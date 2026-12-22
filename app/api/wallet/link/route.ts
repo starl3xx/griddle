@@ -7,7 +7,7 @@ import { isValidAddress } from '@/lib/address';
 import {
   getSessionWallet,
   setSessionWalletOrThrow,
-  clearSessionWallet,
+  clearSessionWalletOrThrow,
 } from '@/lib/wallet-session';
 import { getSessionProfile, setSessionProfileOrThrow } from '@/lib/session-profile';
 import { mergeProfiles } from '@/lib/db/queries';
@@ -65,6 +65,16 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   const boundWallet = await getSessionWallet(sessionId);
   if (boundWallet !== normalized) {
+    // The player has moved on from the earlier wallet. Drop it before
+    // anything below can fail, so nothing is credited or charged to it.
+    if (boundWallet !== null) {
+      try {
+        await clearSessionWalletOrThrow(sessionId);
+      } catch (err) {
+        console.error('[wallet/link] could not drop the earlier wallet', err);
+        return NextResponse.json({ error: 'please retry' }, { status: 503 });
+      }
+    }
     const rl = await checkRateLimit(`wallet-link:${sessionId}`, 20, 60);
     if (!rl.allowed) {
       return new NextResponse(
@@ -75,9 +85,6 @@ export async function POST(req: Request): Promise<NextResponse> {
     const host = req.headers.get('host') ?? '';
     try {
       if (!(await hasProof(sessionId, normalized, host, body))) {
-        // The player has moved on from the earlier wallet. Drop it now,
-        // so nothing is credited or charged to it in the meantime.
-        if (boundWallet !== null) await clearSessionWallet(sessionId);
         const message = await createWalletChallenge(sessionId, normalized, host);
         return NextResponse.json(
           { error: 'wallet ownership not proven', code: 'proof_required', message },
@@ -213,6 +220,11 @@ async function hasProof(
  */
 export async function DELETE(): Promise<NextResponse> {
   const sessionId = await getSessionId();
-  await clearSessionWallet(sessionId);
+  try {
+    await clearSessionWalletOrThrow(sessionId);
+  } catch (err) {
+    console.error('[wallet/link] could not clear the wallet', err);
+    return NextResponse.json({ error: 'please retry' }, { status: 503 });
+  }
   return NextResponse.json({ ok: true });
 }

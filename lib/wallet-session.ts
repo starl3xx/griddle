@@ -13,7 +13,7 @@ import { kv } from './kv';
  * Lifecycle:
  *   - POST /api/wallet/link, with proof → setSessionWalletOrThrow
  *   - /api/solve → getSessionWallet, include in the new row
- *   - DELETE /api/wallet/link (on disconnect) → clearSessionWallet
+ *   - DELETE /api/wallet/link (on disconnect) → clearSessionWalletOrThrow
  *
  * TTL matches the session cookie lifetime (1 year). Failures fall
  * through to "no wallet attributed" — same graceful degradation as
@@ -51,10 +51,7 @@ export async function setSessionWalletOrThrow(
   await kv.set(KEY(sessionId), wallet.toLowerCase(), { ex: ONE_YEAR_SECONDS });
 }
 
-export async function clearSessionWallet(sessionId: string): Promise<void> {
-  try {
-    await kv.del(KEY(sessionId));
-  } catch (err) {
-    console.warn(`[wallet-session] del failed for ${sessionId}:`, err);
-  }
+/** Throws on a KV error: a wallet the player left must not stay bound unnoticed. */
+export async function clearSessionWalletOrThrow(sessionId: string): Promise<void> {
+  await kv.del(KEY(sessionId));
 }

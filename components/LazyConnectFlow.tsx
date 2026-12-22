@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
 import WalletProvider from './WalletProvider';
 import { ProvenConnect } from './ProvenConnect';
 import { connectorKind } from './WalletIcon';
@@ -45,11 +45,17 @@ export default function LazyConnectFlow({
   openKey = 0,
   inMiniApp,
 }: LazyConnectFlowProps) {
+  const reconnectingRef = useRef(false);
   return (
     <WalletProvider>
-      <ProvenConnect onConnect={onConnect} onDisconnect={onDisconnect} inMiniApp={inMiniApp} />
+      <ProvenConnect
+        onConnect={onConnect}
+        onDisconnect={onDisconnect}
+        inMiniApp={inMiniApp}
+        reconnectingRef={reconnectingRef}
+      />
       <AutoOpener openKey={openKey} />
-      <AutoConnectMiniapp inMiniApp={inMiniApp} />
+      <AutoConnectMiniapp inMiniApp={inMiniApp} reconnectingRef={reconnectingRef} />
     </WalletProvider>
   );
 }
@@ -91,7 +97,10 @@ export default function LazyConnectFlow({
 // burns cycles. Bail out so React doesn't churn renders forever.
 const MAX_ZOMBIE_RECOVERIES = 2;
 
-function AutoConnectMiniapp({ inMiniApp }: { inMiniApp: boolean }) {
+function AutoConnectMiniapp({ inMiniApp, reconnectingRef }: {
+  inMiniApp: boolean;
+  reconnectingRef: MutableRefObject<boolean>;
+}) {
   const { isConnected, isReconnecting, connector: activeConnector } = useAccount();
   const { connectors, connect, status } = useConnect();
   const { disconnect } = useDisconnect();
@@ -119,6 +128,7 @@ function AutoConnectMiniapp({ inMiniApp }: { inMiniApp: boolean }) {
       if (!hasMethods) {
         if (zombieRecoveries.current >= MAX_ZOMBIE_RECOVERIES) return;
         zombieRecoveries.current += 1;
+        reconnectingRef.current = true;
         disconnect();
         hasFired.current = false;
         return;
@@ -130,6 +140,7 @@ function AutoConnectMiniapp({ inMiniApp }: { inMiniApp: boolean }) {
       // there's no zombie involved. `hasFired` prevents a loop: after
       // the fresh connect, `isFarcaster` will be true.
       if (!isFarcaster) {
+        reconnectingRef.current = true;
         disconnect();
         hasFired.current = false;
       }
@@ -147,6 +158,7 @@ function AutoConnectMiniapp({ inMiniApp }: { inMiniApp: boolean }) {
     connectors,
     connect,
     disconnect,
+    reconnectingRef,
     status,
   ]);
 

@@ -764,9 +764,15 @@ export default function GameClient({
     }
   }, []);
 
+  // Goes up on every connect and disconnect, so a slow connect can tell
+  // that the player has since left that wallet.
+  const walletRunRef = useRef(0);
+
   const handleWalletConnect = useCallback(
     async (address: string) => {
       const normalized = address.toLowerCase();
+      const run = ++walletRunRef.current;
+      const isStale = () => walletRunRef.current !== run;
       // ProvenConnect only calls this once the server has bound the
       // wallet to the session, so everything below can rely on that
       // binding: the event row, and useDarkMode's settings fetch, which
@@ -826,6 +832,7 @@ export default function GameClient({
         await refetchProfile();
       }
 
+      if (isStale()) return;
       setSessionWallet(normalized);
       // Check wallet premium. If the wallet doesn't have a premium_users
       // row but the session does (fiat paid before wallet connect), migrate
@@ -837,6 +844,7 @@ export default function GameClient({
       const walletData = walletRes?.ok
         ? await walletRes.json().catch(() => null) as { premium?: boolean } | null
         : null;
+      if (isStale()) return;
       if (walletData?.premium) {
         setPremium(true);
       } else if (walletRes?.ok && walletData !== null) {
@@ -850,7 +858,7 @@ export default function GameClient({
         })
           .then((r) => r.ok ? r.json() : null)
           .then((data: { migrated?: boolean } | null) => {
-            if (data?.migrated) setPremium(true);
+            if (data?.migrated && !isStale()) setPremium(true);
           })
           .catch(() => {/* best-effort */});
       }
@@ -940,6 +948,7 @@ export default function GameClient({
   // Reset premium state on disconnect. ProvenConnect clears the
   // server-side session→wallet binding, in order with its link requests.
   const handleWalletDisconnect = useCallback(() => {
+    walletRunRef.current += 1;
     setSessionWallet(null);
     setPremium(false);
     // Reset the pfp-sync session state so a subsequent reconnect

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useAccount, useDisconnect, useSignMessage } from 'wagmi';
 import { getFarcasterToken } from '@/lib/farcaster';
@@ -11,6 +11,11 @@ interface ProvenConnectProps {
   onConnect?: (address: string) => void;
   onDisconnect?: () => void;
   inMiniApp: boolean;
+  /**
+   * Set to true just before the app itself drops a connection in order
+   * to reconnect. The player didn't leave, so the server keeps the link.
+   */
+  reconnectingRef?: MutableRefObject<boolean>;
 }
 
 type LinkResult =
@@ -59,7 +64,7 @@ interface Attempt {
  * asked for. Declining disconnects the wallet, and switching accounts
  * drops the earlier one, so "connected" always means "proven".
  */
-export function ProvenConnect({ onConnect, onDisconnect, inMiniApp }: ProvenConnectProps) {
+export function ProvenConnect({ onConnect, onDisconnect, inMiniApp, reconnectingRef }: ProvenConnectProps) {
   const { connector } = useAccount();
   const { disconnect } = useDisconnect();
   const { signMessageAsync } = useSignMessage();
@@ -134,17 +139,18 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp }: ProvenConn
   // Also runs when the player switches accounts. The server drops the
   // earlier wallet when it sees a different one.
   const handleConnect = useCallback((address: string) => {
+    if (reconnectingRef) reconnectingRef.current = false;
     forget();
     currentRef.current = { address };
     void start(currentRef.current);
-  }, [forget, start]);
+  }, [forget, reconnectingRef, start]);
 
   const handleDisconnect = useCallback(() => {
     currentRef.current = null;
     setError(null);
-    void enqueue(unlinkWallet);
+    if (!reconnectingRef?.current) void enqueue(unlinkWallet);
     forget();
-  }, [enqueue, forget]);
+  }, [enqueue, forget, reconnectingRef]);
 
   const handleSign = async () => {
     if (!pending) return;
