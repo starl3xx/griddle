@@ -34,6 +34,10 @@ import type Stripe from 'stripe';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+/** Stripe retries a failed delivery for days. Past this age, whoever is
+ *  signed in on the paying browser may no longer be the buyer. */
+const JUST_PAID_SECONDS = 10 * 60;
+
 export async function POST(req: Request): Promise<NextResponse> {
   if (!STRIPE_WEBHOOK_SECRET) {
     return NextResponse.json(
@@ -103,7 +107,8 @@ export async function POST(req: Request): Promise<NextResponse> {
     // A buyer signed in by email may have a wallet on their account that
     // isn't connected in this browser. Record the sale against it, so it
     // holds in every browser and in every game that shares Premium.
-    const { wallet, profileId, alreadyPremium } = await findCardBuyer(session, { justPaid: true });
+    const justPaid = Date.now() / 1000 - event.created < JUST_PAID_SECONDS;
+    const { wallet, profileId, alreadyPremium } = await findCardBuyer(session, { justPaid });
     buyerWallet = wallet;
 
     if (alreadyPremium) {
