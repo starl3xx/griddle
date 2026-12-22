@@ -69,8 +69,8 @@ function writePending(wallet: string, txHash: string | null, sentAt = Date.now()
  * Find the payment on-chain when its saved hash leads nowhere. A wallet's
  * "speed up" gives the payment a new hash, and if the page was reloaded
  * meanwhile, nothing told us. Looks at the five hours from just before
- * it was sent. Base's own public node refuses log searches, so this one
- * lookup goes to another public node.
+ * it was sent. Base's own public node was rate-limiting log searches when
+ * tested, so this one lookup goes to another public node.
  */
 async function findSentPayment(wallet: Address, sentAt: number): Promise<string | null> {
   try {
@@ -652,7 +652,7 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
           <p className="text-sm font-medium text-gray-500 dark:text-gray-400 text-center max-w-xs">
             {notSaved === 'email'
               ? 'That email belongs to another Griddle account, so we didn’t save it here.'
-              : 'We couldn’t save your username. You can set it in Settings.'}
+              : 'We couldn’t save the username or email you typed. You can set your username in Settings.'}
           </p>
           <button
             type="button"
