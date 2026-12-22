@@ -207,6 +207,7 @@ Phases: **M1** Core game · **M2** Polish + deploy · **M3** Social surface · *
 | M6-settings-modal | Gear button, SettingsModal, merge-on-bind across wallet + email |
 | M6-signin-framing | “Sign in” framing, complete-profile state, dimmed premium preview |
 | M6-app-icon | 3×3 grid favicon/PWA icon, PNG exports, aligned OG + tutorial palette |
+| M6-streak-protection | Streak protection now spends itself to cover one missed day (previously a switch with no effect) |
 | M7-funnel | `funnel_events` table, typed catalog, idempotent webhook ingest, admin Funnel tab |
 
 </details>
@@ -214,6 +215,7 @@ Phases: **M1** Core game · **M2** Polish + deploy · **M3** Social surface · *
 <details>
 <summary><strong>Recent changes</strong></summary>
 
+- **2026-12-22 — M6-streak-protection**: The Premium switch had never been wired to the streak update, so a missed day always reset. A solve after exactly one missed day now spends an armed protection and keeps the streak, in one atomic statement; the solve modal says so. Rules live in `lib/streaks.ts`.
 - **2026-04-18 — M6-app-icon** (#104): 3×3 grid logo replacing the blue-G favicon/PWA/apple-touch icons, PNG exports at 32–1024 under `public/icons/`, `/api/og` and TutorialModal tile palettes aligned to the same mint/gray/brand-blue stamp.
 - **2026-04-17 — M5-premium-embedded** (#96): Stripe Checkout inline via `EmbeddedCheckoutProvider`; `/api/stripe/checkout` grows `mode: 'embedded' | 'hosted'`; `automatic_payment_methods: { enabled: true }` now surfaces Apple Pay + Google Pay + Link; hosted fallback retained for the Farcaster Frame.
 - **2026-04-15 — M6-settings-modal + merge-on-bind + signin-framing** (#34, #38, #39): New gear button + SettingsModal absorbs identity + premium prefs; wallet↔email reconciliation via atomic `mergeProfiles` CTE; anon Settings renames “Create profile” → “Sign in”; wallet-connected-no-profile gets a Complete-profile state; premium prefs always visible (dimmed when locked); `/api/premium/[wallet]` moved to raw SQL to dodge a reproducible Drizzle `eq()` drift on wallet-keyed reads.

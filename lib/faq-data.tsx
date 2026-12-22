@@ -89,9 +89,9 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: 'What is streak protection?',
     answer: (
       <>
-        Streak protection is a one-shot save for your current streak. If you miss a day while
-        protection is enabled, your streak is preserved and protection is consumed. It
-        replenishes after 7 days, so you get roughly one save per week.
+        A Premium setting that covers one missed day. Turn it on in Settings with a wallet
+        connected. If you miss a single day, your next solve carries your streak on. It’s
+        ready again 7 days after it’s used, and it can’t cover two missed days in a row.
       </>
     ),
   },

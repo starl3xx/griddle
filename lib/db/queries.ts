@@ -18,6 +18,7 @@ import { getCurrentDayNumber } from '@/lib/scheduler';
 import { secondsUntilUtcMidnight, formatUsdc6 } from '@/lib/format';
 import { kv } from '@/lib/kv';
 import { slugifyUsername, validateUsername } from '@/lib/username';
+import { STREAK_PROTECTION_COOLDOWN_DAYS, streakStep } from '@/lib/streaks';
 import { getLeaderboardWordmarks } from '@/lib/wordmarks/leaderboard';
 
 /**
@@ -3197,11 +3198,15 @@ export async function getWordmarksForPlayer(
  *   - First solve ever           → currentStreak = 1, longest = 1
  *   - Same dayNumber as last     → no change (player already solved today)
  *   - dayNumber === last + 1     → currentStreak += 1, bump longest if needed
+ *   - Exactly one day missed     → currentStreak += 1 if the player is
+ *                                  premium and has a streak protection
+ *                                  armed and off cooldown (which this
+ *                                  spends), otherwise reset to 1
  *   - Any larger gap             → currentStreak = 1 (streak broken + restart)
  *
- * Premium streak-protection is NOT integrated here — that's a follow-up.
- * For now, missing a day always resets the streak regardless of the
- * user_settings.streak_protection_enabled flag.
+ * `isPremium` is passed in by the caller rather than inferred from the
+ * settings row: `/api/settings` stores the flag for anyone who sends
+ * it, so an armed protection on its own proves nothing.
  *
  * This is the first write path for the `streaks` table — previously
  * the table was read-only from the admin-seeded side, which meant
@@ -3210,12 +3215,15 @@ export async function getWordmarksForPlayer(
  * earnable.
  *
  * Returns the post-update `currentStreak` so the caller can feed it
- * into awardWordmarks without a follow-up SELECT.
+ * into awardWordmarks without a follow-up SELECT. `protectionUsed` is
+ * true only on the solve that spent a protection, so the UI can say so
+ * once.
  */
 export async function updateStreakForSolve(
   identity: StatsIdentity,
   dayNumber: number,
-): Promise<{ currentStreak: number; longestStreak: number }> {
+  { isPremium }: { isPremium: boolean },
+): Promise<{ currentStreak: number; longestStreak: number; protectionUsed?: boolean }> {
   const playerKey = playerKeyFor(identity);
   if (playerKey == null) {
     // Fully anonymous (session-only) — no identity to attach a
@@ -3282,21 +3290,22 @@ export async function updateStreakForSolve(
     };
   }
 
-  let nextCurrent: number;
-  if (last == null) {
-    nextCurrent = 1;
-  } else if (dayNumber === last) {
+  const step = streakStep(last, dayNumber);
+  if (step === 'same-day') {
     // Same-day re-solve: keep state as-is, don't bump the streak.
     return {
       currentStreak: row.currentStreak,
       longestStreak: row.longestStreak,
     };
-  } else if (dayNumber === last + 1) {
-    nextCurrent = row.currentStreak + 1;
-  } else {
-    // Missed at least one day — streak breaks and restarts at 1.
-    nextCurrent = 1;
   }
+  if (step === 'one-missed' && isPremium && last != null) {
+    const saved = await spendStreakProtection({ playerKey, wallet, profileId, last, dayNumber });
+    if (saved) return { ...saved, protectionUsed: true };
+    // Nothing to spend, or a concurrent request got there first. Fall
+    // through: the guarded UPDATE below resets in the first case and
+    // matches 0 rows (then re-reads the winner) in the second.
+  }
+  const nextCurrent = step === 'extend' ? row.currentStreak + 1 : 1;
 
   const nextLongest = Math.max(row.longestStreak, nextCurrent);
 
@@ -3336,6 +3345,65 @@ export async function updateStreakForSolve(
     currentStreak: reread?.currentStreak ?? nextCurrent,
     longestStreak: reread?.longestStreak ?? nextLongest,
   };
+}
+
+/**
+ * Spend one streak protection to carry a streak over a single missed
+ * day. Returns the new streak, or null if there was nothing to spend.
+ *
+ * Both writes live in one statement because neon-http has no
+ * interactive transactions: a protection must never be consumed without
+ * the streak being saved, nor a streak saved for free. `held` locks the
+ * streak row first, so of two simultaneous solves the second waits,
+ * sees `last_solved_day_number` has moved, and spends nothing.
+ *
+ * Settings are keyed on wallet. A player signed in by email on another
+ * device has no wallet on the session, so fall back to the one on their
+ * profile. An account with no wallet at all can't arm a protection.
+ */
+async function spendStreakProtection(input: {
+  playerKey: string;
+  wallet: string | null;
+  profileId: number | null;
+  last: number;
+  dayNumber: number;
+}): Promise<{ currentStreak: number; longestStreak: number } | null> {
+  const { playerKey, wallet, profileId, last, dayNumber } = input;
+  const result = await db.execute<{ currentStreak: number; longestStreak: number }>(sql`
+    WITH held AS (
+      SELECT player_key
+      FROM streaks
+      WHERE player_key = ${playerKey} AND last_solved_day_number = ${last}
+      FOR UPDATE
+    ),
+    spent AS (
+      UPDATE user_settings
+      SET streak_protection_used_at = (now() AT TIME ZONE 'utc'),
+          updated_at = (now() AT TIME ZONE 'utc')
+      WHERE wallet = COALESCE(
+              ${wallet}::text,
+              (SELECT lower(p.wallet) FROM profiles p WHERE p.id = ${profileId}::int)
+            )
+        AND streak_protection_enabled
+        AND (
+          streak_protection_used_at IS NULL
+          OR streak_protection_used_at <=
+             (now() AT TIME ZONE 'utc') - make_interval(days => ${STREAK_PROTECTION_COOLDOWN_DAYS}::int)
+        )
+        AND EXISTS (SELECT 1 FROM held)
+      RETURNING wallet
+    )
+    UPDATE streaks
+    SET current_streak = current_streak + 1,
+        longest_streak = GREATEST(longest_streak, current_streak + 1),
+        last_solved_day_number = ${dayNumber},
+        updated_at = (now() AT TIME ZONE 'utc')
+    WHERE player_key = ${playerKey}
+      AND EXISTS (SELECT 1 FROM spent)
+    RETURNING current_streak AS "currentStreak", longest_streak AS "longestStreak"
+  `);
+  const rows = Array.isArray(result) ? result : (result.rows ?? []);
+  return rows[0] ?? null;
 }
 
 /**
