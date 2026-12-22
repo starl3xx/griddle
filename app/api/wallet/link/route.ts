@@ -63,7 +63,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   const sessionId = await getSessionId();
   const normalized = body.wallet.toLowerCase();
 
-  if ((await getSessionWallet(sessionId)) !== normalized) {
+  const boundWallet = await getSessionWallet(sessionId);
+  if (boundWallet !== normalized) {
     const rl = await checkRateLimit(`wallet-link:${sessionId}`, 20, 60);
     if (!rl.allowed) {
       return new NextResponse(
@@ -74,6 +75,9 @@ export async function POST(req: Request): Promise<NextResponse> {
     const host = req.headers.get('host') ?? '';
     try {
       if (!(await hasProof(sessionId, normalized, host, body))) {
+        // The player has moved on from the earlier wallet. Drop it now,
+        // so nothing is credited or charged to it in the meantime.
+        if (boundWallet !== null) await clearSessionWallet(sessionId);
         const message = await createWalletChallenge(sessionId, normalized, host);
         return NextResponse.json(
           { error: 'wallet ownership not proven', code: 'proof_required', message },
