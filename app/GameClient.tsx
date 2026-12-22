@@ -662,19 +662,22 @@ export default function GameClient({
   const [profileLoaded, setProfileLoaded] = useState(false);
   const hasSessionProfile = profile !== null;
 
-  // An older request can answer after a newer one, with the account of a
-  // wallet the player has left. Such an answer is ignored.
+  // How many times the player has left a wallet. Slow requests compare it
+  // before and after, and ignore an answer about a wallet since left.
+  const walletsLeftRef = useRef(0);
+  // Keeps an older answer from replacing a newer one.
   const profileRequestRef = useRef(0);
   const profileShownRef = useRef(0);
 
   /** Fetches /api/profile and updates local state. Returns the snapshot. */
   const refetchProfile = useCallback(async (): Promise<ProfileSnapshot | null> => {
     const request = ++profileRequestRef.current;
+    const walletsLeft = walletsLeftRef.current;
     try {
       const res = await fetch('/api/profile');
       if (!res.ok) { setProfileLoaded(true); return null; }
       const data = (await res.json()) as { profile: ProfileSnapshot | null };
-      if (request > profileShownRef.current) {
+      if (request > profileShownRef.current && walletsLeft === walletsLeftRef.current) {
         profileShownRef.current = request;
         setProfile(data.profile);
       }
@@ -773,15 +776,11 @@ export default function GameClient({
     }
   }, []);
 
-  // Goes up on every connect and disconnect, so a slow connect can tell
-  // that the player has since left that wallet.
-  const walletRunRef = useRef(0);
-
   const handleWalletConnect = useCallback(
     async (address: string) => {
       const normalized = address.toLowerCase();
-      const run = ++walletRunRef.current;
-      const isStale = () => walletRunRef.current !== run;
+      const walletsLeft = walletsLeftRef.current;
+      const isStale = () => walletsLeft !== walletsLeftRef.current;
       // ProvenConnect only calls this once the server has bound the
       // wallet to the session, so everything below can rely on that
       // binding: the event row, and useDarkMode's settings fetch, which
@@ -960,7 +959,7 @@ export default function GameClient({
   // Reset premium state on disconnect. ProvenConnect clears the
   // server-side session→wallet binding, in order with its link requests.
   const handleWalletDisconnect = useCallback(() => {
-    walletRunRef.current += 1;
+    walletsLeftRef.current += 1;
     setSessionWallet(null);
     setPremium(false);
     // Reset the pfp-sync session state so a subsequent reconnect
