@@ -26,6 +26,7 @@ import { uploadAvatar } from '@/lib/avatar-upload';
 import { suggestUsernameFromWallet, validateUsername } from '@/lib/username';
 import { getDefaultAvatarDataUri, pickAvatarSeed } from '@/lib/default-avatar';
 import { hapticsAvailable } from '@/lib/haptics';
+import { protectionCooldownDaysLeft } from '@/lib/streaks';
 
 /**
  * Shape of the profile object surfaced by GET /api/profile. Kept narrow
@@ -48,6 +49,8 @@ export interface ProfileSnapshot {
 }
 
 interface SettingsResponse {
+  /** Null when the session has no wallet bound, so nothing can be saved. */
+  wallet: string | null;
   streakProtectionEnabled: boolean;
   streakProtectionUsedAt: string | null;
   unassistedModeEnabled: boolean;
@@ -99,8 +102,6 @@ interface SettingsModalProps {
   onRefreshPremium: () => void;
 }
 
-// Mirrors the 7-day cooldown constant in lib/db/queries.ts / the settings API
-const PROTECTION_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
@@ -257,16 +258,14 @@ export function SettingsModal({
         ? `${sessionWallet.slice(0, 6)}…${sessionWallet.slice(-4)}`
         : 'Anonymous');
 
-  // Streak protection cooldown (mirrors StatsModal logic)
-  const protectionUsedAt = settings?.streakProtectionUsedAt
-    ? new Date(settings.streakProtectionUsedAt)
-    : null;
-  const protectionOnCooldown = protectionUsedAt
-    ? Date.now() - protectionUsedAt.getTime() < PROTECTION_COOLDOWN_MS
-    : false;
-  const cooldownDaysLeft = protectionOnCooldown && protectionUsedAt
-    ? Math.ceil((PROTECTION_COOLDOWN_MS - (Date.now() - protectionUsedAt.getTime())) / (24 * 60 * 60 * 1000))
-    : 0;
+  const cooldownDaysLeft = protectionCooldownDaysLeft(
+    settings?.streakProtectionUsedAt ? new Date(settings.streakProtectionUsedAt) : null,
+    new Date(),
+  );
+  // Premium settings are stored per wallet, and /api/settings rejects a
+  // save without one. Say so instead of showing a switch that does
+  // nothing when tapped.
+  const settingsNeedWallet = premium && settings != null && !settings.wallet;
 
   return (
     // Outer overlay respects the device safe-area insets so the modal
@@ -530,14 +529,16 @@ export function SettingsModal({
             description={
               !premium
                 ? 'Save your streak once per week if you miss a day'
-                : protectionOnCooldown
-                  ? `Available again in ${cooldownDaysLeft}d`
-                  : settings?.streakProtectionEnabled
-                    ? 'Armed — will save your streak once'
-                    : 'Saves your streak if you miss a day'
+                : settingsNeedWallet
+                  ? 'Connect a wallet to turn this on'
+                  : cooldownDaysLeft > 0
+                    ? `Used. Ready again in ${cooldownDaysLeft}d`
+                    : settings?.streakProtectionEnabled
+                      ? 'On. Covers one missed day a week'
+                      : 'Turn on to cover one missed day a week'
             }
             checked={premium ? (settings?.streakProtectionEnabled ?? false) : false}
-            disabled={!premium || savingProtection || protectionOnCooldown}
+            disabled={!premium || settingsNeedWallet || savingProtection}
             onChange={() => toggleSetting('streakProtectionEnabled')}
           />
           <ToggleRow
@@ -549,10 +550,12 @@ export function SettingsModal({
             description={
               !premium
                 ? 'Hide cell hints for a Blameless Wordmark on solves'
-                : 'Hides cell hints — earn 🎯 Blameless for solving blind'
+                : settingsNeedWallet
+                  ? 'Connect a wallet to turn this on'
+                  : 'Hides cell hints — earn 🎯 Blameless for solving blind'
             }
             checked={premium ? (settings?.unassistedModeEnabled ?? false) : false}
-            disabled={!premium || savingUnassisted}
+            disabled={!premium || settingsNeedWallet || savingUnassisted}
             onChange={() => toggleSetting('unassistedModeEnabled')}
           />
         </Section>

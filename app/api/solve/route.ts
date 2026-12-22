@@ -96,6 +96,8 @@ interface SolveResponseBody {
    * than failing the whole solve response.
    */
   currentStreak: number | null;
+  /** True only on the solve that spent a streak protection. */
+  streakSaved?: boolean;
   averageMs: number | null;
   percentileRank: number | null;
   dailyRank: number | null;
@@ -309,6 +311,7 @@ export async function POST(
   // bypass the pipeline since they have nowhere to store the award.
   let earnedWordmarks: string[] = [];
   let currentStreak: number | null = null;
+  let streakSaved = false;
   let summary: { averageMs: number | null; percentileRank: number | null; dailyRank: number | null } = {
     averageMs: null,
     percentileRank: null,
@@ -328,11 +331,12 @@ export async function POST(
       // preserves the original wordmark pipeline's blast radius.
       const [streakResult, lifetimeSolves] = await Promise.all([
         flag === null
-          ? updateStreakForSolve(identity, body.dayNumber)
-          : Promise.resolve({ currentStreak: 0, longestStreak: 0 }),
+          ? updateStreakForSolve(identity, body.dayNumber, { isPremium })
+          : Promise.resolve({ currentStreak: 0, longestStreak: 0, protectionUsed: false }),
         getLifetimeSolveCount(identity),
       ]);
       currentStreak = streakResult.currentStreak;
+      streakSaved = streakResult.protectionUsed === true;
       earnedWordmarks = await awardWordmarks({
         wallet,
         profileId,
@@ -374,6 +378,7 @@ export async function POST(
     word: solved ? puzzle.word : undefined,
     earnedWordmarks,
     currentStreak,
+    streakSaved,
     averageMs: summary.averageMs,
     percentileRank: summary.percentileRank,
     dailyRank: summary.dailyRank,

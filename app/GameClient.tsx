@@ -74,6 +74,7 @@ interface SolveResult {
   word: string;
   earnedWordmarks: string[];
   currentStreak: number | null;
+  streakSaved: boolean;
   averageMs: number | null;
   percentileRank: number | null;
   dailyRank: number | null;
@@ -431,12 +432,14 @@ export default function GameClient({
    */
   const solveSummaryRef = useRef<{
     currentStreak: number | null;
+    streakSaved: boolean;
     averageMs: number | null;
     percentileRank: number | null;
     dailyRank: number | null;
     isPremium: boolean;
   }>({
     currentStreak: null,
+    streakSaved: false,
     averageMs: null,
     percentileRank: null,
     dailyRank: null,
@@ -476,6 +479,7 @@ export default function GameClient({
           serverSolveMs?: number | null;
           earnedWordmarks?: string[];
           currentStreak?: number | null;
+          streakSaved?: boolean;
           averageMs?: number | null;
           percentileRank?: number | null;
           dailyRank?: number | null;
@@ -495,6 +499,7 @@ export default function GameClient({
         // streak / avg / rank by the time it opens.
         solveSummaryRef.current = {
           currentStreak: typeof data.currentStreak === 'number' ? data.currentStreak : null,
+          streakSaved: data.streakSaved === true,
           averageMs: typeof data.averageMs === 'number' ? data.averageMs : null,
           percentileRank: typeof data.percentileRank === 'number' ? data.percentileRank : null,
           dailyRank: typeof data.dailyRank === 'number' ? data.dailyRank : null,
@@ -557,6 +562,7 @@ export default function GameClient({
       earnedWordmarksRef.current = [];
       solveSummaryRef.current = {
         currentStreak: null,
+        streakSaved: false,
         averageMs: null,
         percentileRank: null,
         dailyRank: null,
@@ -1530,6 +1536,7 @@ export default function GameClient({
           unassisted={solveResult.unassisted}
           earnedWordmarks={solveResult.earnedWordmarks}
           currentStreak={solveResult.currentStreak}
+          streakSaved={solveResult.streakSaved}
           averageMs={solveResult.averageMs}
           percentileRank={solveResult.percentileRank}
           dailyRank={solveResult.dailyRank}

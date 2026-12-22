@@ -27,6 +27,8 @@ interface SolveModalProps {
    * ranks and the modal collapses to the lean share-first layout.
    */
   currentStreak: number | null;
+  /** True when this solve spent a streak protection to cover a missed day. */
+  streakSaved?: boolean;
   averageMs: number | null;
   percentileRank: number | null;
   dailyRank: number | null;
@@ -71,6 +73,7 @@ export function SolveModal({
   unassisted = false,
   earnedWordmarks = [],
   currentStreak,
+  streakSaved = false,
   averageMs,
   percentileRank,
   dailyRank,
@@ -274,6 +277,12 @@ export function SolveModal({
                 <Flame className="w-3.5 h-3.5" weight="fill" aria-hidden />
                 {currentStreak}-day streak
               </div>
+            )}
+
+            {streakSaved && (
+              <p className="text-xs font-medium text-gray-600 dark:text-gray-400">
+                You missed a day. Streak protection saved your streak.
+              </p>
             )}
 
             {(avgDelta != null || percentileRank != null) && (
