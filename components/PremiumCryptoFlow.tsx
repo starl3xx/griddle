@@ -8,7 +8,7 @@ import {
   useSwitchChain,
   useWriteContract,
 } from 'wagmi';
-import { erc20Abi } from 'viem';
+import { createPublicClient, erc20Abi, http, type Address } from 'viem';
 import { base } from 'viem/chains';
 import { Crown, CircleNotch } from '@phosphor-icons/react';
 import {
@@ -36,17 +36,17 @@ class CheckoutError extends Error {}
  * window or reloads after paying, reopening checkout finishes that
  * payment instead of asking for a second one.
  */
-const PENDING_KEY = 'griddle:pending-premium-tx';
+const pendingKey = (wallet: string) => `griddle:pending-premium-tx:${wallet.toLowerCase()}`;
 
 /** How long a payment can go unseen on-chain before we offer a way out. */
 const LOST_AFTER_MS = 10 * 60 * 1000;
 
 function readPending(wallet: string): { txHash: string; sentAt: number } | null {
   try {
-    const raw = JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null') as
-      | { wallet?: string; txHash?: string; sentAt?: number }
+    const raw = JSON.parse(localStorage.getItem(pendingKey(wallet)) ?? 'null') as
+      | { txHash?: string; sentAt?: number }
       | null;
-    if (raw?.wallet !== wallet.toLowerCase() || !raw.txHash) return null;
+    if (!raw?.txHash) return null;
     return { txHash: raw.txHash, sentAt: raw.sentAt ?? 0 };
   } catch {
     return null;
@@ -56,12 +56,43 @@ function readPending(wallet: string): { txHash: string; sentAt: number } | null 
 function writePending(wallet: string, txHash: string | null, sentAt = Date.now()): void {
   try {
     if (txHash) {
-      localStorage.setItem(PENDING_KEY, JSON.stringify({ wallet: wallet.toLowerCase(), txHash, sentAt }));
+      localStorage.setItem(pendingKey(wallet), JSON.stringify({ txHash, sentAt }));
     } else {
-      localStorage.removeItem(PENDING_KEY);
+      localStorage.removeItem(pendingKey(wallet));
     }
   } catch {
     // Storage blocked. The in-memory copy still covers this window.
+  }
+}
+
+/**
+ * Find the payment on-chain when its saved hash leads nowhere. A wallet's
+ * "speed up" gives the payment a new hash, and if the page was reloaded
+ * meanwhile, nothing told us. Looks at the five hours from just before
+ * it was sent. Base's own public node refuses log searches, so this one
+ * lookup goes to another public node.
+ */
+async function findSentPayment(wallet: Address, sentAt: number): Promise<string | null> {
+  try {
+    const client = createPublicClient({
+      chain: base,
+      transport: http('https://base-rpc.publicnode.com'),
+    });
+    const latest = await client.getBlockNumber();
+    // Base makes a block every 2 seconds. Start 5 minutes early.
+    const age = BigInt(Math.max(0, Math.ceil((Date.now() - sentAt) / 2000)) + 150);
+    const fromBlock = latest > age ? latest - age : 0n;
+    const logs = await client.getContractEvents({
+      address: getUsdcAddress(),
+      abi: erc20Abi,
+      eventName: 'Transfer',
+      args: { from: wallet, to: getPremiumTreasuryAddress() },
+      fromBlock,
+      toBlock: latest - fromBlock > 9000n ? fromBlock + 9000n : latest,
+    });
+    return logs.find((l) => l.args.value === PREMIUM_PRICE_USDC)?.transactionHash ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -147,6 +178,8 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
   // re-render after 409 doesn't briefly read an old snapshot.
   const paidTxHashRef = useRef<string | null>(null);
   const sentAtRef = useRef(0);
+  // Which wallet the two refs above belong to.
+  const paidWalletRef = useRef<string | null>(null);
 
   // Signals the user that the optional email they typed collided with
   // an existing profile — premium is still active, but the email
@@ -161,7 +194,8 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
     if (!isConnected || !address) return;
     let cancelled = false;
     setIdentityLoading(true);
-    if (!paidTxHashRef.current) {
+    if (paidWalletRef.current !== address) {
+      paidWalletRef.current = address;
       const pending = readPending(address);
       paidTxHashRef.current = pending?.txHash ?? null;
       sentAtRef.current = pending?.sentAt ?? 0;
@@ -301,9 +335,18 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       paidTxHashRef.current = txHash;
       writePending(address, txHash, sentAtRef.current);
     }
-    const result = await callVerify(txHash, draft).catch(
+    const verify = (hash: string) => callVerify(hash, draft).catch(
       () => ({ kind: 'error' as const, error: 'network error', notFound: false }),
     );
+    let result = await verify(txHash);
+    if (result.kind === 'error' && result.notFound) {
+      const found = await findSentPayment(address, sentAtRef.current);
+      if (found && found !== txHash) {
+        paidTxHashRef.current = found;
+        writePending(address, found, sentAtRef.current);
+        result = await verify(found);
+      }
+    }
     if (result.kind === 'ok') {
       setEmailTakenNotice(result.emailTaken);
       paidTxHashRef.current = null;

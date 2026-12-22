@@ -887,14 +887,22 @@ export async function getProfileByWallet(wallet: string): Promise<ProfileRow | n
   return raw == null ? null : toProfileRow(raw);
 }
 
-/** The wallet saved on a profile, or null. */
-export async function getProfileWallet(profileId: number): Promise<string | null> {
-  const rows = await db
-    .select({ wallet: profiles.wallet })
+/** What a card sale needs to know about the buyer's account. */
+export async function getProfilePurchase(profileId: number): Promise<{
+  wallet: string | null;
+  premiumSource: string | null;
+  stripeSessionId: string | null;
+} | null> {
+  const [row] = await db
+    .select({
+      wallet: profiles.wallet,
+      premiumSource: profiles.premiumSource,
+      stripeSessionId: profiles.stripeSessionId,
+    })
     .from(profiles)
     .where(eq(profiles.id, profileId))
     .limit(1);
-  return rows[0]?.wallet?.toLowerCase() ?? null;
+  return row ? { ...row, wallet: row.wallet?.toLowerCase() ?? null } : null;
 }
 
 /**
@@ -2042,10 +2050,8 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
   if (!wallet && !handle && emailValue) {
     // Signed-in buyer: attach the purchase to the account they were
     // using. This is the buyer's own session, not the unverified email,
-    // so the warning above does not apply. Limited to profiles with no
-    // wallet because `/api/wallet/link` binds a session to a wallet's
-    // profile without proof of ownership. A profile that does have a
-    // wallet takes the wallet path instead (see the webhook).
+    // so the warning above does not apply. A profile that has a wallet
+    // takes the wallet path instead (see lib/card-buyer.ts).
     if (input.signedInProfileId != null) {
       const attached = await db
         .update(profiles)

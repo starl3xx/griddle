@@ -9,6 +9,11 @@ export const PREMIUM_PRICE_LABEL = `$${PREMIUM_PRICE_USD}`;
 export const PREMIUM_PRICE_CENTS = PREMIUM_PRICE_USD * 100;
 /** USDC has 6 decimals. */
 export const PREMIUM_PRICE_USDC = BigInt(PREMIUM_PRICE_USD) * 1_000_000n;
+/**
+ * Base block from 2026-12-22, before USDC checkout opened. The receiving
+ * wallet is shared, so a transfer older than this was for something else.
+ */
+export const PREMIUM_USDC_SINCE_BLOCK = 73_837_669n;
 
 /**
  * The same Premium also covers Substrate (see docs/one-premium.md).

@@ -1,12 +1,9 @@
 import { getStripe } from '@/lib/stripe';
+import { findCardBuyer, type CardBuyer } from '@/lib/card-buyer';
 import { isValidAddress } from '@/lib/address';
 import { isValidEmail, normalizeEmail } from '@/lib/email';
 import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
-import {
-  findRecordedStripeSessions,
-  getPremiumRowByWallet,
-  recordFiatUnlock,
-} from '@/lib/db/queries';
+import { findRecordedStripeSessions, recordFiatUnlock } from '@/lib/db/queries';
 import type Stripe from 'stripe';
 import type { Address } from 'viem';
 
@@ -25,8 +22,8 @@ import type { Address } from 'viem';
  * Stripe what it has been paid for, then checks each of those payments
  * against the DB. A paid session with no record is a gap.
  *
- * Wallet-path gaps are healed here, with the same primitives the
- * webhook uses. Email-only gaps are reported but never healed — see
+ * Gaps with a known buyer (a wallet or a signed-in account) are healed
+ * here, as the webhook would. Email-only gaps are reported only — see
  * `reconcileStripeSessions` for why that asymmetry is deliberate.
  */
 
@@ -59,7 +56,7 @@ export type GapOutcome =
    *  payment state could not be read from Stripe. The next run retries
    *  it automatically. No action needed. */
   | 'heal_deferred'
-  /** The wallet already holds premium from a different purchase or
+  /** The buyer already holds premium from a different purchase or
    *  grant. A human should refund the duplicate charge. */
   | 'needs_manual_refund'
   /** Anonymous buyer, no wallet to attach premium to. Not healable
@@ -216,32 +213,23 @@ async function loadPaymentFacts(session: Stripe.Checkout.Session): Promise<Payme
 }
 
 /**
- * Re-run the webhook's fulfillment for one wallet-path session.
- *
- * Built from the same primitives the webhook calls, including its
- * duplicate-payment guard: a wallet that is already premium keeps the
- * row it has.
+ * Re-run the webhook's fulfillment for one session with a known buyer.
+ * A buyer who already has Premium keeps it, as in the webhook.
  */
-async function healWalletSession(
+async function healSession(
   session: Stripe.Checkout.Session,
-  wallet: Address,
+  buyer: CardBuyer,
   email: string | null,
 ): Promise<{ outcome: GapOutcome; detail?: string }> {
-  const externalId = externalIdForStripe(session.id);
-
-  const existing = await getPremiumRowByWallet(wallet);
-  if (existing && existing.externalId !== externalId) {
-    return {
-      outcome: 'needs_manual_refund',
-      detail: `wallet already premium via ${existing.source} (externalId ${existing.externalId ?? 'null'})`,
-    };
+  if (buyer.alreadyPremium) {
+    return { outcome: 'needs_manual_refund', detail: buyer.alreadyPremium };
   }
-
   try {
     await recordFiatUnlock({
       stripeSessionId: session.id,
-      wallet,
-      externalId,
+      wallet: buyer.wallet,
+      signedInProfileId: buyer.profileId,
+      externalId: externalIdForStripe(session.id),
       amountCents: session.amount_total,
       email,
     });
@@ -255,6 +243,8 @@ async function healWalletSession(
 /**
  * Compare paid Stripe sessions against the DB and repair what can be
  * repaired.
+ *
+ * A buyer with a wallet, or signed in to an account, is repaired.
  *
  * **Why email-only gaps are reported, never healed.** An anonymous
  * buyer's premium lives in a session KV key tied to the browser tab
@@ -301,7 +291,7 @@ export async function reconcileStripeSessions(options?: {
     const rawEmail = session.customer_details?.email ?? session.customer_email ?? null;
     const email = isValidEmail(rawEmail) ? normalizeEmail(rawEmail) : null;
 
-    const base = {
+    const base: Omit<ReconcileGap, 'outcome'> = {
       stripeSessionId: session.id,
       createdAt: new Date(session.created * 1000).toISOString(),
       wallet,
@@ -349,7 +339,16 @@ export async function reconcileStripeSessions(options?: {
       continue;
     }
 
-    if (!wallet) {
+    let buyer: CardBuyer;
+    try {
+      buyer = await findCardBuyer(session);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      gaps.push({ ...base, outcome: 'heal_failed', detail: message });
+      continue;
+    }
+    base.wallet = buyer.wallet;
+    if (!buyer.wallet && buyer.profileId === null) {
       gaps.push({ ...base, outcome: 'no_wallet_anchor' });
       continue;
     }
@@ -365,7 +364,7 @@ export async function reconcileStripeSessions(options?: {
 
     healsSpent += 1;
     try {
-      const result = await healWalletSession(session, wallet, email);
+      const result = await healSession(session, buyer, email);
       gaps.push({ ...base, ...result });
       if (result.outcome === 'healed') gapsHealed += 1;
     } catch (err) {

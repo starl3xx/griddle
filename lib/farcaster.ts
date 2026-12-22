@@ -109,6 +109,22 @@ export function useFarcaster(): FarcasterState {
 }
 
 /**
+ * A token that proves to our server which Farcaster account this is.
+ * Most clients issue it without a prompt. Null when the client doesn't
+ * support it or takes too long; callers fall back to a wallet signature.
+ */
+export async function getFarcasterToken(): Promise<string | null> {
+  try {
+    const { sdk } = await import('@farcaster/miniapp-sdk');
+    const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
+    const result = await Promise.race([sdk.quickAuth.getToken(), timeout]);
+    return result?.token ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Three-state result from `composeCast`:
  *
  *   - `cast`       — the user actually posted a cast

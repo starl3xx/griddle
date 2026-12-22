@@ -1,15 +1,13 @@
 import { NextResponse } from 'next/server';
 import { getStripe, STRIPE_WEBHOOK_SECRET } from '@/lib/stripe';
-import { getPremiumRowByWallet, getProfileWallet, recordFiatUnlock } from '@/lib/db/queries';
+import { findCardBuyer } from '@/lib/card-buyer';
+import { recordFiatUnlock } from '@/lib/db/queries';
 import { setSessionPremium } from '@/lib/session-premium';
-import { getSessionProfile } from '@/lib/session-profile';
 import { recordFunnelEvent } from '@/lib/funnel/record';
 import { isValidSessionId } from '@/lib/session';
-import { isValidAddress } from '@/lib/address';
 import { isValidEmail, normalizeEmail } from '@/lib/email';
 import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
 import type Stripe from 'stripe';
-import type { Address } from 'viem';
 
 /**
  * POST /api/stripe/webhook
@@ -71,10 +69,6 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   const metadata = session.metadata ?? {};
   const sessionId = isValidSessionId(metadata.sessionId) ? metadata.sessionId : null;
-  const wallet =
-    typeof metadata.wallet === 'string' && isValidAddress(metadata.wallet)
-      ? (metadata.wallet.toLowerCase() as Address)
-      : null;
 
   // Email source of truth — what the buyer actually entered on the
   // Stripe page. `customer_details.email` is populated post-payment;
@@ -104,50 +98,44 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'missing sessionId in metadata' }, { status: 500 });
   }
 
+  let buyerWallet: string | null = null;
   try {
     // A buyer signed in by email may have a wallet on their account that
     // isn't connected in this browser. Record the sale against it, so it
     // holds in every browser and in every game that shares Premium.
-    const profileId = wallet ? null : await getSessionProfile(sessionId);
-    const buyerWallet =
-      wallet ?? (profileId != null ? await getProfileWallet(profileId) : null);
+    const { wallet, profileId, alreadyPremium } = await findCardBuyer(session);
+    buyerWallet = wallet;
+
+    if (alreadyPremium) {
+      // Keep the Premium they have, log loudly, and refund this charge
+      // by hand.
+      console.warn('[stripe/webhook] buyer already premium, manual refund required', {
+        wallet: buyerWallet,
+        profileId,
+        detail: alreadyPremium,
+        stripeSessionId: session.id,
+      });
+      // Still counted: we did receive the payment.
+      try {
+        await recordFunnelEvent(
+          { name: 'checkout_completed', method: 'fiat' },
+          { sessionId, wallet: buyerWallet, idempotencyKey: event.id },
+        );
+      } catch (err) {
+        console.warn('[stripe/webhook] funnel telemetry emit failed', err);
+      }
+      return NextResponse.json({
+        received: true,
+        sessionId: session.id,
+        note: 'buyer already premium, manual refund required',
+      });
+    }
 
     if (buyerWallet) {
-      // The wallet may already have Premium from another purchase or a
-      // grant. Keep that row, log loudly, and refund this charge by hand.
-      // A matching externalId means Stripe is retrying THIS session, so
-      // let it through; the write below is idempotent.
-      const externalId = externalIdForStripe(session.id);
-      const existing = await getPremiumRowByWallet(buyerWallet);
-      if (existing && existing.externalId !== externalId) {
-        console.warn('[stripe/webhook] wallet already premium, manual refund required', {
-          wallet: buyerWallet,
-          existingSource: existing.source,
-          existingExternalId: existing.externalId,
-          thisSessionExternalId: externalId,
-          existingUnlockedAt: existing.unlockedAt,
-          stripeSessionId: session.id,
-        });
-        // Still counted: we did receive the payment.
-        try {
-          await recordFunnelEvent(
-            { name: 'checkout_completed', method: 'fiat' },
-            { sessionId, wallet: buyerWallet, idempotencyKey: event.id },
-          );
-        } catch (err) {
-          console.warn('[stripe/webhook] funnel telemetry emit failed', err);
-        }
-        return NextResponse.json({
-          received: true,
-          sessionId: session.id,
-          note: 'wallet already premium, manual refund required',
-        });
-      }
-
       await recordFiatUnlock({
         stripeSessionId: session.id,
         wallet: buyerWallet,
-        externalId,
+        externalId: externalIdForStripe(session.id),
         amountCents: session.amount_total,
         email,
       });
@@ -180,7 +168,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   try {
     await recordFunnelEvent(
       { name: 'checkout_completed', method: 'fiat' },
-      { sessionId, wallet, idempotencyKey: event.id },
+      { sessionId, wallet: buyerWallet, idempotencyKey: event.id },
     );
   } catch (err) {
     console.warn('[stripe/webhook] funnel telemetry emit failed', err);

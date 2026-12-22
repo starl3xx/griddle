@@ -60,6 +60,8 @@ export const FAQ_ITEMS: FaqItem[] = [
         No. You can play and track solves without a wallet. Connecting a wallet links your
         history across devices and lets you pay for Premium with USDC. Paying by card works
         without a wallet. Sign in before you pay and Premium follows you to other devices.
+        When you connect a wallet, you sign a short message to prove it’s yours. That’s free
+        and can’t move your funds.
       </>
     ),
   },

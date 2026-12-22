@@ -14,9 +14,10 @@ import {
   HandleTakenError,
   EmailTakenError,
 } from '@/lib/db/queries';
-import { PREMIUM_PRICE_USDC } from '@/lib/premium';
+import { PREMIUM_PRICE_USDC, PREMIUM_USDC_SINCE_BLOCK } from '@/lib/premium';
 import { recordFunnelEvent } from '@/lib/funnel/record';
 import { getSessionId } from '@/lib/session';
+import { getSessionWallet } from '@/lib/wallet-session';
 import { isValidAddress } from '@/lib/address';
 import { checkRateLimit, rateLimitResponseInit } from '@/lib/rate-limit';
 import { validateUsername } from '@/lib/username';
@@ -36,6 +37,7 @@ import { isValidEmail, normalizeEmail } from '@/lib/email';
  *   2. It carries a Transfer event from the real USDC contract
  *   3. The recipient is our treasury
  *   4. The amount is exactly the Premium price
+ *   5. It was sent after USDC checkout opened
  *
  * The buyer is the Transfer event's `from`. Anything else is rejected
  * and nothing is written; the client may retry.
@@ -139,13 +141,17 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'transaction reverted', code: 'payment_invalid' }, { status: 400 });
   }
 
+  const usdcPayment =
+    receipt.blockNumber >= PREMIUM_USDC_SINCE_BLOCK
+      ? findUsdcPayment({
+          logs: receipt.logs,
+          usdc: getUsdcAddress(),
+          treasury: getPremiumTreasuryAddress(),
+          amount: PREMIUM_PRICE_USDC,
+        })
+      : null;
   const payment =
-    findUsdcPayment({
-      logs: receipt.logs,
-      usdc: getUsdcAddress(),
-      treasury: getPremiumTreasuryAddress(),
-      amount: PREMIUM_PRICE_USDC,
-    }) ||
+    usdcPayment ||
     (premiumAddress && findLegacyUnlock(receipt.logs, premiumAddress)) ||
     null;
   if (!payment) {
@@ -161,16 +167,21 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'payer is not a valid address' }, { status: 400 });
   }
 
-  // Transaction hashes are public, so anyone can call this route with
-  // someone else's payment. That must never let them edit the payer's
-  // account: a swapped email would let them sign in as the payer. The
-  // form is only shown to a wallet with no username yet, so once there
-  // is one, ignore whatever identity the caller sent.
+  // The form is only shown to a wallet with no username yet, so once
+  // there is one, ignore whatever identity the caller sent.
   const existingProfile = await getProfileByWallet(wallet);
   if (existingProfile?.handle) {
     handle = null;
     email = null;
   } else if (existingProfile?.email) {
+    email = null;
+  }
+
+  // Transaction hashes are public, so anyone can call this route with
+  // someone else's payment. Only the payer may name the account: a
+  // stranger's email here would let them sign in as the payer.
+  if ((await getSessionWallet(sessionId)) !== wallet) {
+    handle = null;
     email = null;
   }
 

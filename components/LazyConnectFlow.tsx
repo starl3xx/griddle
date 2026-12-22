@@ -2,11 +2,12 @@
 
 import { useEffect, useRef } from 'react';
 import WalletProvider from './WalletProvider';
-import { ConnectButton } from './ConnectButton';
+import { ProvenConnect } from './ProvenConnect';
 import { connectorKind } from './WalletIcon';
 import { useAccount, useConnect, useDisconnect } from 'wagmi';
 
 interface LazyConnectFlowProps {
+  /** Called once the wallet is connected and proven to be the player's. */
   onConnect?: (address: string) => void;
   onDisconnect?: () => void;
   /**
@@ -46,7 +47,7 @@ export default function LazyConnectFlow({
 }: LazyConnectFlowProps) {
   return (
     <WalletProvider>
-      <ConnectButton onConnect={onConnect} onDisconnect={onDisconnect} inMiniApp={inMiniApp} />
+      <ProvenConnect onConnect={onConnect} onDisconnect={onDisconnect} inMiniApp={inMiniApp} />
       <AutoOpener openKey={openKey} />
       <AutoConnectMiniapp inMiniApp={inMiniApp} />
     </WalletProvider>

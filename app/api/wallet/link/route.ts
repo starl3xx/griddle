@@ -5,16 +5,31 @@ import { solves, profiles, puzzleCrumbs } from '@/lib/db/schema';
 import { getSessionId } from '@/lib/session';
 import { isValidAddress } from '@/lib/address';
 import {
+  getSessionWallet,
   setSessionWalletOrThrow,
   clearSessionWallet,
 } from '@/lib/wallet-session';
 import { getSessionProfile, setSessionProfileOrThrow } from '@/lib/session-profile';
 import { mergeProfiles } from '@/lib/db/queries';
+import { checkRateLimit, rateLimitResponseInit } from '@/lib/rate-limit';
+import {
+  checkWalletSignature,
+  createWalletChallenge,
+  fidFromToken,
+  isPrimaryWalletOfFid,
+} from '@/lib/wallet-proof';
 
 /**
  * POST /api/wallet/link
  *
- * Body: `{ wallet: "0x..." }`
+ * Body: `{ wallet: "0x...", signature?, farcasterToken? }`
+ *
+ * Binds a wallet to the session once the player proves they control it.
+ * Without proof the answer is 401 with a `message` to sign; the client
+ * signs it and posts again with `signature`. Inside Farcaster, a Quick
+ * Auth token does instead, if the wallet is that account's primary
+ * address. A session that has already proven this wallet needs no new
+ * proof, so a page reload never prompts.
  *
  * Retroactively attributes all anonymous solves on the current session
  * to the given wallet. This runs once when a user connects their
@@ -29,32 +44,50 @@ import { mergeProfiles } from '@/lib/db/queries';
  * In M5-premium-checkout when the premium burn lands, this same endpoint will also
  * trigger a stream of leaderboard recomputes. For M5-wallets it's pure
  * backfill — no other side effects.
- *
- * Note: this endpoint accepts the wallet from the request body without
- * verification (no signature). That's intentional for M5-wallets — wallet
- * authentication via SIWE / signed message can come in M5 if we ever
- * need to prove ownership beyond "the user told us." The risk surface
- * is "user A claims wallet B's anonymous solves," which is a credit
- * theft of work the legitimate wallet owner never did anyway. Low
- * stakes; not worth the extra signing dance pre-launch.
  */
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request): Promise<NextResponse> {
-  let body: { wallet?: string };
+  let body: { wallet?: string; signature?: string; farcasterToken?: string };
   try {
-    body = (await req.json()) as { wallet?: string };
+    body = (await req.json()) as typeof body;
   } catch {
     return NextResponse.json({ error: 'invalid json' }, { status: 400 });
   }
 
-  if (!body.wallet || !isValidAddress(body.wallet)) {
+  if (typeof body.wallet !== 'string' || !isValidAddress(body.wallet)) {
     return NextResponse.json({ error: 'invalid wallet address' }, { status: 400 });
   }
 
   const sessionId = await getSessionId();
   const normalized = body.wallet.toLowerCase();
+
+  if ((await getSessionWallet(sessionId)) !== normalized) {
+    const rl = await checkRateLimit(`wallet-link:${sessionId}`, 20, 60);
+    if (!rl.allowed) {
+      return new NextResponse(
+        JSON.stringify({ error: 'too many attempts, slow down' }),
+        rateLimitResponseInit(rl),
+      );
+    }
+    const host = req.headers.get('host') ?? '';
+    try {
+      if (!(await hasProof(sessionId, normalized, host, body))) {
+        const message = await createWalletChallenge(sessionId, normalized, host);
+        return NextResponse.json(
+          { error: 'wallet ownership not proven', code: 'proof_required', message },
+          { status: 401 },
+        );
+      }
+    } catch (err) {
+      console.error('[wallet/link] could not check proof', err);
+      return NextResponse.json(
+        { error: 'could not check the wallet; please retry' },
+        { status: 503 },
+      );
+    }
+  }
 
   // Three writes, one purpose: (1) backfill historical anonymous
   // solves for this session, (2) backfill historical anonymous
@@ -149,6 +182,19 @@ export async function POST(req: Request): Promise<NextResponse> {
     linked: result.length,
     crumbsLinked: crumbBackfill.length,
   });
+}
+
+async function hasProof(
+  sessionId: string,
+  wallet: string,
+  host: string,
+  body: { signature?: unknown; farcasterToken?: unknown },
+): Promise<boolean> {
+  if (typeof body.signature === 'string' && /^0x[a-fA-F0-9]{2,20000}$/.test(body.signature)) {
+    return checkWalletSignature(sessionId, wallet, body.signature as `0x${string}`);
+  }
+  const fid = await fidFromToken(body.farcasterToken, host);
+  return fid !== null && (await isPrimaryWalletOfFid(wallet, fid));
 }
 
 /**
