@@ -54,9 +54,10 @@ async function keepOldBinding(sessionId: string, profileId: number): Promise<num
   const keep =
     row !== undefined &&
     (row.wallet === null || row.wallet.toLowerCase() === (await getSessionWallet(sessionId)));
-  if (keep) await setSessionProfileOrThrow(sessionId, profileId);
+  // NX: a sign-in that landed since the read above wins.
+  if (keep) await kv.set(KEY(sessionId), profileId, { ex: ONE_YEAR, nx: true });
   await kv.del(OLD_KEY(sessionId));
-  return keep ? profileId : null;
+  return kv.get<number>(KEY(sessionId));
 }
 
 /**

@@ -40,14 +40,24 @@ async function linkWallet(body: {
   return { status: 'error' };
 }
 
+/** Best effort: if it fails, the next connect replaces the binding. */
+async function unlinkWallet(): Promise<void> {
+  await fetch('/api/wallet/link', { method: 'DELETE' }).catch(() => {});
+}
+
+/** One connection of one wallet. Answers for an earlier one are stale. */
+interface Attempt {
+  address: string;
+}
+
 /**
  * ConnectButton, plus proof that the wallet is the player's own. The
  * rest of the app hears about a wallet only after the server accepts it.
  *
  * Signing starts from a button in our dialog, not straight after the
  * wallet connects, because browsers block wallet popups that no tap
- * asked for. Declining disconnects the wallet, so "connected" always
- * means "proven".
+ * asked for. Declining disconnects the wallet, and switching accounts
+ * drops the earlier one, so "connected" always means "proven".
  */
 export function ProvenConnect({ onConnect, onDisconnect, inMiniApp }: ProvenConnectProps) {
   const { connector } = useAccount();
@@ -55,80 +65,110 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp }: ProvenConn
   const { signMessageAsync } = useSignMessage();
 
   // `message` is null when the server couldn't be reached.
-  const [pending, setPending] = useState<{ address: string; message: string | null } | null>(null);
+  const [pending, setPending] = useState<{ attempt: Attempt; message: string | null } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const connectorRef = useRef(connector);
   connectorRef.current = connector;
-  // The address being connected now. An answer for any other is stale.
-  const currentRef = useRef<string | null>(null);
+  const currentRef = useRef<Attempt | null>(null);
   const linkedRef = useRef(false);
 
-  const finish = useCallback((address: string, result: LinkResult) => {
-    if (currentRef.current !== address) return;
+  // Requests run one at a time, in order. Otherwise a slow link could
+  // land after the unlink for the same wallet and leave it bound.
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueue = useCallback(<T,>(request: () => Promise<T>): Promise<T> => {
+    const next = queueRef.current.then(request);
+    queueRef.current = next;
+    return next;
+  }, []);
+  const link = useCallback(
+    (attempt: Attempt, proof?: { signature?: string; farcasterToken?: string }) =>
+      enqueue<LinkResult>(async () =>
+        currentRef.current === attempt
+          ? linkWallet({ wallet: attempt.address, ...proof })
+          : { status: 'error' },
+      ),
+    [enqueue],
+  );
+
+  const finish = useCallback((attempt: Attempt, result: LinkResult) => {
+    if (currentRef.current !== attempt) return;
     setBusy(false);
     if (result.status === 'linked') {
       linkedRef.current = true;
       setPending(null);
       setError(null);
-      onConnect?.(address);
+      onConnect?.(attempt.address);
     } else if (result.status === 'proof_required') {
-      setPending({ address, message: result.message });
+      setPending({ attempt, message: result.message });
     } else {
-      setPending({ address, message: null });
+      setPending({ attempt, message: null });
       setError('We couldn’t reach Griddle. Check your connection and try again.');
     }
   }, [onConnect]);
 
-  const handleConnect = useCallback(async (address: string) => {
-    currentRef.current = address;
+  const start = useCallback(async (attempt: Attempt) => {
     setError(null);
-    let result = await linkWallet({ wallet: address });
+    let result = await link(attempt);
     if (
       result.status === 'proof_required' &&
       connectorRef.current &&
       connectorKind(connectorRef.current) === 'farcaster'
     ) {
       const farcasterToken = await getFarcasterToken();
-      if (farcasterToken) result = await linkWallet({ wallet: address, farcasterToken });
+      if (farcasterToken) result = await link(attempt, { farcasterToken });
     }
-    finish(address, result);
-  }, [finish]);
+    finish(attempt, result);
+  }, [finish, link]);
 
-  const handleDisconnect = useCallback(() => {
-    currentRef.current = null;
+  // Tell the app the wallet it knew is gone, if it knew one.
+  const forget = useCallback(() => {
     setPending(null);
-    setError(null);
     setBusy(false);
     if (!linkedRef.current) return;
     linkedRef.current = false;
     onDisconnect?.();
   }, [onDisconnect]);
 
+  // Also runs when the player switches accounts. The server drops the
+  // earlier wallet when it sees a different one.
+  const handleConnect = useCallback((address: string) => {
+    forget();
+    currentRef.current = { address };
+    void start(currentRef.current);
+  }, [forget, start]);
+
+  const handleDisconnect = useCallback(() => {
+    currentRef.current = null;
+    setError(null);
+    void enqueue(unlinkWallet);
+    forget();
+  }, [enqueue, forget]);
+
   const handleSign = async () => {
     if (!pending) return;
-    const { address, message } = pending;
+    const { attempt, message } = pending;
     setBusy(true);
     setError(null);
     if (message === null) {
-      await handleConnect(address);
+      await start(attempt);
       return;
     }
     let signature: string;
     try {
-      signature = await signMessageAsync({ message, account: address as `0x${string}` });
+      signature = await signMessageAsync({ message, account: attempt.address as `0x${string}` });
     } catch {
-      if (currentRef.current !== address) return;
+      if (currentRef.current !== attempt) return;
       setBusy(false);
       setError('The message wasn’t signed. You can try again.');
       return;
     }
-    const result = await linkWallet({ wallet: address, signature });
-    if (result.status === 'proof_required' && currentRef.current === address) {
+    const result = await link(attempt, { signature });
+    if (result.status === 'proof_required' && currentRef.current === attempt) {
       setError('That signature didn’t match this wallet. Please try again.');
     }
-    finish(address, result);
+    finish(attempt, result);
   };
 
   return (
@@ -136,7 +176,7 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp }: ProvenConn
       <ConnectButton onConnect={handleConnect} onDisconnect={handleDisconnect} inMiniApp={inMiniApp} />
       {pending && (
         <ProofDialog
-          address={pending.address}
+          address={pending.attempt.address}
           canSign={pending.message !== null}
           busy={busy}
           error={error}

@@ -937,9 +937,8 @@ export default function GameClient({
     return () => controller.abort();
   }, [inMiniApp, fid, pfpUrl, sessionWallet, username, displayName, refetchProfile, premium]);
 
-  // Reset premium state on disconnect AND clear the server-side
-  // session→wallet binding so subsequent solves aren’t silently
-  // attributed to the just-disconnected wallet.
+  // Reset premium state on disconnect. ProvenConnect clears the
+  // server-side session→wallet binding, in order with its link requests.
   const handleWalletDisconnect = useCallback(() => {
     setSessionWallet(null);
     setPremium(false);
@@ -952,11 +951,6 @@ export default function GameClient({
     // the avatar server-side. Both refs are session-lifecycle state.
     prevPremiumRef.current = false;
     lastSyncedPfpUrlRef.current = null;
-    fetch('/api/wallet/link', { method: 'DELETE' }).catch(() => {
-      // Best-effort: the client UI is already in disconnect state,
-      // a failed delete just means the binding lingers in KV until
-      // the TTL expires or the next connect overwrites it.
-    });
   }, []);
 
   // walletEnabled gates the dynamic import of the wagmi stack. False
