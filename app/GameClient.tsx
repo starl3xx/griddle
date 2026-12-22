@@ -662,13 +662,18 @@ export default function GameClient({
   const [profileLoaded, setProfileLoaded] = useState(false);
   const hasSessionProfile = profile !== null;
 
+  // Only the newest request may update the profile. An older one can
+  // answer late, with the account of a wallet the player has left.
+  const profileRequestRef = useRef(0);
+
   /** Fetches /api/profile and updates local state. Returns the snapshot. */
   const refetchProfile = useCallback(async (): Promise<ProfileSnapshot | null> => {
+    const request = ++profileRequestRef.current;
     try {
       const res = await fetch('/api/profile');
       if (!res.ok) { setProfileLoaded(true); return null; }
       const data = (await res.json()) as { profile: ProfileSnapshot | null };
-      setProfile(data.profile);
+      if (profileRequestRef.current === request) setProfile(data.profile);
       setProfileLoaded(true);
       return data.profile;
     } catch {
@@ -799,6 +804,8 @@ export default function GameClient({
         // that was never actually POSTed, and the pfp-listening
         // effect would skip the real new URL on its next run.
         const sentPfpUrl = pfpUrlRef.current ?? null;
+        const farcasterToken = await getFarcasterToken();
+        if (isStale()) return;
         try {
           const res = await fetch('/api/profile/farcaster', {
             method: 'POST',
@@ -809,9 +816,10 @@ export default function GameClient({
               displayName: displayNameRef.current ?? null,
               avatarUrl: sentPfpUrl,
               wallet: normalized,
-              farcasterToken: await getFarcasterToken(),
+              farcasterToken,
             }),
           });
+          if (isStale()) return;
           // Refetch the profile so SettingsModal + the gear avatar
           // reflect the server-side binding without a reload.
           if (res.ok) {
