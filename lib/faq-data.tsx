@@ -58,9 +58,8 @@ export const FAQ_ITEMS: FaqItem[] = [
     answer: (
       <>
         No. You can play and track solves without a wallet. Connecting a wallet links your
-        history across devices and enables the crypto ($WORD) payment path. Fiat (Stripe)
-        checkout works without a wallet — your Premium is bound to your browser session and
-        migrates to a wallet if you connect one later.
+        history across devices and lets you pay for Premium with USDC. Paying by card works
+        without a wallet. Sign in before you pay and Premium follows you to other devices.
       </>
     ),
   },
@@ -70,7 +69,7 @@ export const FAQ_ITEMS: FaqItem[] = [
       <>
         Griddle Premium is a one-time unlock (no subscription). It gives you the daily
         leaderboard, the full puzzle archive, streak protection, unassisted mode, and
-        Wordmarks. Pay $5 with $WORD (crypto) or $6 with card / Apple Pay.
+        Wordmarks. It costs $5, by card, Apple Pay, or USDC.
       </>
     ),
   },
@@ -105,24 +104,11 @@ export const FAQ_ITEMS: FaqItem[] = [
     ),
   },
   {
-    question: 'What happens to my money when I pay with Stripe?',
+    question: 'How do I use Premium on another device?',
     answer: (
       <>
-        A portion of every fiat payment is swapped to $WORD on Uniswap on Base and placed in
-        an escrow contract. After 30 days (Stripe’s chargeback window), it is permanently
-        burned — removed from $WORD supply forever. The $1 premium over the crypto price
-        ($6 vs $5) covers Stripe fees, swap fees, and a treasury margin.
-      </>
-    ),
-  },
-  {
-    question: 'Why a 30-day delay before the burn?',
-    answer: (
-      <>
-        Credit card disputes can arrive weeks after a charge. The escrow window matches
-        Stripe’s dispute window so refunds are possible without reversing an irreversible
-        burn. After the window, anyone can call <code>burnEscrowed()</code> on-chain — the burn
-        is permissionless.
+        Sign in there with the same email, or connect the same wallet. If you paid by card
+        without signing in, use the email you gave at checkout.
       </>
     ),
   },
@@ -131,19 +117,17 @@ export const FAQ_ITEMS: FaqItem[] = [
     answer: (
       <>
         $WORD is the native token shared between Griddle and our sibling game
-        Let’s Have A Word. It lives on Base. You never need to hold it directly — Premium
-        unlocks and streak milestone rewards handle $WORD automatically.
+        Let’s Have A Word. It lives on Base. You don’t need it to play or to buy Premium.
       </>
     ),
   },
   {
-    question: 'How does the crypto unlock work?',
+    question: 'How do I pay with USDC?',
     answer: (
       <>
-        You sign one EIP-2612 permit over $5 USDC — no gas for the permit, no approval
-        dance, no separate $WORD purchase. In a single transaction the contract pulls the
-        USDC, swaps it to $WORD on Uniswap, and burns the $WORD. A client-computed minimum
-        output protects against MEV slippage. You’re Premium forever.
+        Connect a wallet that holds 5 USDC on Base and approve one payment. Premium unlocks as
+        soon as the payment confirms, usually within a few seconds. Your wallet may add a small
+        network fee.
       </>
     ),
   },

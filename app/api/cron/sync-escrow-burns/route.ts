@@ -21,9 +21,12 @@ import { and, eq, isNotNull } from 'drizzle-orm';
 /**
  * GET /api/cron/sync-escrow-burns
  *
- * Two responsibilities, run hourly via Vercel Cron:
+ * Three responsibilities, run hourly via Vercel Cron. The first two only
+ * concern card sales made before M6-one-premium, which locked $WORD in
+ * an escrow. No new sale adds to them, and both can be deleted once
+ * every `escrow_status` is 'burned' or 'refunded':
  *
- *  1. **Backfill pending escrow-opens** — if the Stripe webhook failed
+ *  1. **Backfill pending escrow-opens** — if the Stripe webhook had failed
  *     to open the on-chain escrow at `checkout.session.completed` time,
  *     the session landed in the `griddle:escrow-retries` queue. We
  *     drain that queue here and try again. The contract's
@@ -174,9 +177,8 @@ export async function GET(req: Request): Promise<NextResponse> {
 
     try {
       // The oracle can drift between the original webhook and this retry,
-      // so re-quote $WORD fresh. $5 matches the on-chain escrow size
-      // set by the webhook (see FIAT_ESCROW_USD there) — the Stripe
-      // charge is $6 but only $5 worth of $WORD is burned.
+      // so re-quote $WORD fresh. Those sales were charged $6 and
+      // promised a burn of $5 worth of $WORD (FIAT_ESCROW_USD).
       const wordAmount = await quoteWordForUsd(FIAT_ESCROW_USD);
       const result = await openEscrowForFiatSession({
         user: entry.wallet,

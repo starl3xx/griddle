@@ -59,8 +59,8 @@ Connecting a wallet unlocks optional extras: streak tracking, personal archive, 
 
 **No.** You have three ways to sign in and unlock Premium:
 
-1. **Connect a wallet** — $5 USDC, one signed permit; the contract atomically swaps USDC → $WORD and burns it
-2. **Apple Pay or card** — $6 via Stripe Checkout, no wallet needed. Your unlock binds to your browser session and automatically migrates to a wallet-keyed record the first time you connect one
+1. **Connect a wallet** — send $5 USDC on Base
+2. **Apple Pay or card** — $5 via Stripe Checkout, no wallet needed. Sign in before you pay and Premium follows your account to other devices
 3. **Magic-link email** — drop in your email, click the link we send, and you have a profile immediately. You can pay to upgrade later, or just use it for streak tracking
 
 Sign-in and sign-up are the same button on purpose — the magic-link flow is a find-or-create, so existing users get merged back into their profile and new users get one created. Each path produces a real profile in our database. The leaderboard shows your display name (or handle, or a shortened wallet) regardless of how you signed in.
@@ -97,7 +97,6 @@ Token address on Base: [`0x304e649e69979298BD1AEE63e175ADf07885fb4b`](https://ba
 
 In Griddle, $WORD powers:
 
-- **Premium unlock** — one-time $5 USDC (swapped to $WORD and burned on-chain) unlocks Premium forever
 - **Streak milestone rewards** — earn $WORD bonuses at 7, 30, 100, and 365-day streaks
 - **Post-launch** — Farcaster share bounties and other engagement rewards
 
@@ -105,7 +104,7 @@ In Griddle, $WORD powers:
 
 ## What is Premium?
 
-Premium is a one-time unlock. **$5 USDC (swapped to $WORD and burned permanently) or $6 via Apple Pay / card.** Not a subscription.
+Premium is a one-time unlock. **$5, by card, Apple Pay, or USDC.** Not a subscription.
 
 **What you get:**
 
@@ -117,7 +116,7 @@ Premium is a one-time unlock. **$5 USDC (swapped to $WORD and burned permanently
 - **Dark mode** — universal toggle (free tier has it too, but the setting syncs across devices once you have an account)
 - **Wordmarks** — achievements for your best solves (coming soon)
 
-Premium status is recorded in our database, not onchain. The token burn is the deflationary signal — not the access-control mechanism.
+Premium status is recorded in our database, not onchain.
 
 ---
 
@@ -125,9 +124,9 @@ Premium status is recorded in our database, not onchain. The token burn is the d
 
 From the Premium modal you pick a path:
 
-**Crypto ($5 USDC).** You sign a single EIP-2612 permit over $5 of native Base USDC — no gas for the permit, no approval dance, no separate $WORD purchase. `GriddlePremium.unlockWithUsdc` pulls the USDC, routes it through Uniswap’s Universal Router into $WORD, and burns every $WORD the swap produced, all in one atomic transaction. A client-computed `minWordOut` floored by our $WORD/USD oracle protects against MEV slippage. We read the `UnlockedWithUsdcSwap` event from the receipt server-side (we don’t trust the client) before flipping you to Premium.
+**USDC ($5).** You send 5 USDC on Base in one ordinary payment. Our server reads the transaction from the chain and checks the token, the recipient, and the amount before unlocking (we don’t trust the client).
 
-**Apple Pay / card ($6).** You’re redirected to a Stripe Checkout session with Apple Pay enabled. The $1 premium over the crypto path covers Stripe fees (~$0.45) plus a small treasury margin that replenishes our pre-staged $WORD stockpile over time. Stripe sends a signed webhook back to us when payment settles; we open an on-chain escrow against the stockpile and flip you to Premium immediately — no wallet needed. If you later connect a wallet, your session-bound unlock automatically migrates to a wallet-keyed record. Fiat unlocks use **escrow-then-burn**: the $WORD sits in a hold contract for ~30 days before final burn, so a chargeback can be refunded back to treasury.
+**Apple Pay / card ($5).** You pay through Stripe Checkout. Stripe sends us a signed message when the payment settles, and we unlock Premium right away. No wallet needed. If you’re signed in, Premium is saved to your account. If you’re not, it’s saved in your browser, and you can use it elsewhere by signing in with the email you gave at checkout. If that email already has a Griddle account, sign in before you pay.
 
 Once unlocked, you’re Premium **forever**. No renewals.
 

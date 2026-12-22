@@ -107,14 +107,15 @@ export const solves = pgTable(
 /**
  * Premium unlock ledger, keyed on the wallet address that paid (or
  * was granted). `source` distinguishes:
- *   - 'crypto'      — $5 USDC permit → Universal Router swap → $WORD burn
- *                     via GriddlePremium.unlockWithUsdc (single tx)
- *   - 'fiat'        — Apple Pay / card via Stripe → escrow (staged $WORD)
- *                     → burn after dispute window
+ *   - 'crypto'      — $5 USDC sent to our treasury
+ *   - 'fiat'        — Apple Pay / card via Stripe
  *   - 'admin_grant' — comped manually by an operator from /admin (no burn, no tx)
  *
  * Payment telemetry columns:
- *   - `usdcAmount`    — USDC pulled on the crypto path. Null on fiat / grant.
+ *   - `usdcAmount`    — dollars paid, for USDC and card alike. Null on
+ *                       grants and on card sales before M6-one-premium.
+ *                       The $WORD and escrow columns below are null on
+ *                       every sale since then.
  *   - `wordBurned`    — $WORD wei burned for the unlock. Crypto: set at
  *                       unlock. Fiat: null until the escrow-burn cron
  *                       observes the on-chain `EscrowBurned` event.

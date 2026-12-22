@@ -31,14 +31,6 @@ export function getStripe(): Stripe {
 }
 
 /**
- * The Stripe Price id for Griddle Premium fiat checkout. Created in the
- * Stripe dashboard as a one-time $6 charge with lookup key
- * `griddle_premium_v1`. Set in env so dev / staging / prod can point at
- * different test vs live prices without code changes.
- */
-export const STRIPE_PRICE_ID = process.env.STRIPE_PRICE_ID ?? '';
-
-/**
  * Webhook signing secret from Stripe CLI (`stripe listen`) in dev, and
  * the `whsec_...` value from the Stripe dashboard in prod. Verified on
  * every webhook request; a missing or mismatched secret rejects the

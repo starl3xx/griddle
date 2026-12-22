@@ -65,8 +65,8 @@ One-time $5 unlock gives you:
 
 Two ways to pay:
 
-- **USDC** — $5 flat. Swapped to $WORD on-chain and burned in the same transaction. Deflationary by design.
-- **Card / Apple Pay / Google Pay** — $6 via Stripe. The $1 covers processing and the small treasury margin that keeps the burn pipeline stocked.
+- **Card / Apple Pay / Google Pay** — via Stripe
+- **USDC** — on Base
 
 Pay once, you’re premium forever.
 
@@ -88,7 +88,7 @@ Griddle is a Next.js 14 app on Vercel, Postgres on Neon, Base Chain for premium,
 | Chain | Base — `GriddlePremium.sol` + `GriddleRewards.sol` |
 | Token | $WORD (`0x304e649e69979298BD1AEE63e175ADf07885fb4b`) — shared with Let’s Have A Word |
 | Wallet | wagmi 2.x + viem · Farcaster connector · Coinbase Smart Wallet |
-| Payments | Stripe (embedded Checkout) · ERC-2612 permit on Base |
+| Payments | Stripe (embedded Checkout) · USDC transfer on Base |
 | OG images | `@vercel/og` (Satori) |
 | Hosting | Vercel · griddle.fun |
 
@@ -164,14 +164,14 @@ Puzzle words and schedule are **not** committed — they live in Neon.
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | Upstash Redis |
 | `NEXT_PUBLIC_SITE_URL` | Canonical site URL |
 | `NEXT_PUBLIC_WORD_TOKEN_ADDRESS` | $WORD ERC-20 on Base |
-| `NEXT_PUBLIC_GRIDDLE_PREMIUM_ADDRESS` | `GriddlePremium` deployment |
+| `NEXT_PUBLIC_GRIDDLE_PREMIUM_ADDRESS` | `GriddlePremium` deployment. Only settles older card sales; keep set until they finish |
 | `NEXT_PUBLIC_GRIDDLE_REWARDS_ADDRESS` | `GriddleRewards` deployment |
 | `NEXT_PUBLIC_CHAIN_ID` | `8453` (Base mainnet) |
 | `ORACLE_API_KEY` | CoinGecko (shared with LHAW) |
 | `STRIPE_SECRET_KEY` / `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` | Stripe Checkout |
 | `STRIPE_WEBHOOK_SECRET` | Webhook signature verification |
-| `STRIPE_PRICE_LOOKUP_KEY` | Stable price lookup (default `griddle_premium_v1`) |
-| `ESCROW_MANAGER_PRIVATE_KEY` | Operator EOA for fiat escrow unlocks |
+| `NEXT_PUBLIC_PREMIUM_TREASURY_ADDRESS` | Optional. Wallet that receives USDC for Premium. Defaults to the revenue wallet shared with Lexigotchi |
+| `ESCROW_MANAGER_PRIVATE_KEY` | Operator EOA for older card-sale escrows |
 | `RESEND_API_KEY` / `EMAIL_FROM` | Magic-link email transport |
 | `BOT_THRESHOLD_INELIGIBLE_MS` / `BOT_THRESHOLD_SUSPICIOUS_MS` / `BOT_THRESHOLD_STDDEV_MS` | Anti-bot tuning |
 | `ADMIN_WALLETS` | Comma-separated lowercase 0x addresses for `/admin` |
@@ -208,6 +208,7 @@ Phases: **M1** Core game · **M2** Polish + deploy · **M3** Social surface · *
 | M6-signin-framing | “Sign in” framing, complete-profile state, dimmed premium preview |
 | M6-app-icon | 3×3 grid favicon/PWA icon, PNG exports, aligned OG + tutorial palette |
 | M6-streak-protection | Streak protection now spends itself to cover one missed day (previously a switch with no effect) |
+| M6-one-premium | Flat $5 by card or USDC, no $WORD step; one purchase for Griddle and Substrate; card purchases follow the account |
 | M7-funnel | `funnel_events` table, typed catalog, idempotent webhook ingest, admin Funnel tab |
 
 </details>
@@ -215,6 +216,7 @@ Phases: **M1** Core game · **M2** Polish + deploy · **M3** Social surface · *
 <details>
 <summary><strong>Recent changes</strong></summary>
 
+- **2026-12-22 — M6-one-premium**: Premium is a flat $5 by card or USDC, priced in `lib/premium.ts`. USDC is a plain transfer to our treasury, checked on-chain by `/api/premium/verify`; card sales no longer open a $WORD escrow. Escrows opened by older sales still settle hourly. Card buyers without a wallet now keep Premium on their account instead of in one browser. See `docs/one-premium.md`.
 - **2026-12-22 — M6-streak-protection**: The Premium switch had never been wired to the streak update, so a missed day always reset. A solve after exactly one missed day now spends an armed protection and keeps the streak, in one atomic statement; the solve modal says so. Rules live in `lib/streaks.ts`.
 - **2026-04-18 — M6-app-icon** (#104): 3×3 grid logo replacing the blue-G favicon/PWA/apple-touch icons, PNG exports at 32–1024 under `public/icons/`, `/api/og` and TutorialModal tile palettes aligned to the same mint/gray/brand-blue stamp.
 - **2026-04-17 — M5-premium-embedded** (#96): Stripe Checkout inline via `EmbeddedCheckoutProvider`; `/api/stripe/checkout` grows `mode: 'embedded' | 'hosted'`; `automatic_payment_methods: { enabled: true }` now surfaces Apple Pay + Google Pay + Link; hosted fallback retained for the Farcaster Frame.
@@ -241,7 +243,7 @@ Phases: **M1** Core game · **M2** Polish + deploy · **M3** Social surface · *
 7. Wallet connection is never required to play.
 8. Identity has no single anchor. `profile_id` is the canonical key, but wallet, email, and handle are all independent claim anchors that converge on the same profile row. A user can sign in via any one and their history follows — no “reset when you connect a wallet” cliff.
 9. Progress belongs to the player, not the wallet. Solves, streaks, and wordmarks are scoped to `profile_id`, so handle-only users get full history and a later wallet connection joins the record (never wipes and restarts).
-10. The game is always free. Premium is a one-time **$5 unlock** — not a subscription — and opens daily ranked leaderboards, the full archive, streak protection, stats, unassisted mode, and wordmark tracking. Two payment paths: crypto (EIP-2612 permit + burn of $WORD on Base) or fiat (Stripe / Apple Pay); both land in the same `premium_users` ledger.
+10. The game is always free. Premium is a one-time **$5 unlock** — not a subscription — and opens daily ranked leaderboards, the full archive, streak protection, stats, unassisted mode, and wordmark tracking. Two ways to pay the same price: USDC on Base or card (Stripe / Apple Pay); both land in the same `premium_users` ledger. The one purchase also covers Substrate (`docs/one-premium.md`).
 11. Unassisted solves are marked separately on the leaderboard.
 12. Anti-bot telemetry has been captured from day one.
 

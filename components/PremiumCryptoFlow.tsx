@@ -5,16 +5,17 @@ import {
   useAccount,
   useDisconnect,
   usePublicClient,
-  useSignTypedData,
+  useSwitchChain,
   useWriteContract,
 } from 'wagmi';
+import { erc20Abi } from 'viem';
+import { base } from 'viem/chains';
 import { Crown, CircleNotch } from '@phosphor-icons/react';
-import { griddlePremiumAbi, usdcAbi, wordOracleAbi } from '@/lib/contracts/griddlePremiumAbi';
 import {
-  getGriddlePremiumAddress,
+  getPremiumTreasuryAddress,
   getUsdcAddress,
-  CHAIN_ID,
 } from '@/lib/contracts/addresses';
+import { PREMIUM_PRICE_LABEL, PREMIUM_PRICE_USD, PREMIUM_PRICE_USDC } from '@/lib/premium';
 import { trackEvent } from '@/lib/funnel/client';
 import { validateUsername, suggestUsernameFromWallet } from '@/lib/username';
 import { EMAIL_RE } from '@/lib/email';
@@ -26,36 +27,50 @@ interface PremiumCryptoFlowProps {
   onCancel: () => void;
 }
 
+/** A problem the player can fix, with a message written for them. */
+class CheckoutError extends Error {}
+
 /**
- * Sentinel for the StaleOraclePrice pre-flight bail. Throwing a typed
- * error lets the top-level catch distinguish "contract would revert
- * because the LHAW market-cap cron has fallen behind" from every other
- * failure, so we can surface a retry-friendly message + fiat nudge
- * instead of dumping the user into the generic "Close" error pane.
- *
- * Matches the semantic of the on-chain check at GriddlePremium.sol:262,
- * performed client-side so we never ask the user for a permit signature
- * for a tx that's guaranteed to revert.
+ * The payment hash is saved the moment the wallet returns it, and kept
+ * until the server confirms or rejects it. If the player closes the
+ * window or reloads after paying, reopening checkout finishes that
+ * payment instead of asking for a second one.
  */
-class StaleOracleError extends Error {
-  constructor() {
-    super('stale-oracle-price');
-    this.name = 'StaleOracleError';
+const PENDING_KEY = 'griddle:pending-premium-tx';
+
+/** How long a payment can go unseen on-chain before we offer a way out. */
+const LOST_AFTER_MS = 10 * 60 * 1000;
+
+function readPending(wallet: string): { txHash: string; sentAt: number } | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null') as
+      | { wallet?: string; txHash?: string; sentAt?: number }
+      | null;
+    if (raw?.wallet !== wallet.toLowerCase() || !raw.txHash) return null;
+    return { txHash: raw.txHash, sentAt: raw.sentAt ?? 0 };
+  } catch {
+    return null;
   }
 }
 
-/** Matches the `MAX_ORACLE_AGE` constant on GriddlePremium. Kept in
- *  sync by hand — the contract reads from the same constant on-chain.
- *  If the contract value ever changes, update here too. */
-const MAX_ORACLE_AGE_SECONDS = 5n * 60n;
+function writePending(wallet: string, txHash: string | null, sentAt = Date.now()): void {
+  try {
+    if (txHash) {
+      localStorage.setItem(PENDING_KEY, JSON.stringify({ wallet: wallet.toLowerCase(), txHash, sentAt }));
+    } else {
+      localStorage.removeItem(PENDING_KEY);
+    }
+  } catch {
+    // Storage blocked. The in-memory copy still covers this window.
+  }
+}
 
 type Phase =
   | 'identity'  // collecting handle (+ optional email) before tx
-  | 'idle'      // waiting for user to click Unlock
-  | 'quoting'   // fetching oracle price to floor minWordOut
-  | 'signing'   // waiting for USDC permit signature
-  | 'submitting' // waiting for on-chain tx broadcast
-  | 'verifying' // waiting for server to verify the tx
+  | 'idle'      // ready to start the payment
+  | 'preparing' // checking network and balance
+  | 'paying'    // waiting for the player to approve in their wallet
+  | 'verifying' // paid; waiting for the server to confirm it
   | 'done'      // unlock confirmed
   | 'error';
 
@@ -68,11 +83,9 @@ interface IdentityDraft {
 }
 
 /**
- * Crypto unlock flow (M5-usdc-premium + M6-premium-email-anchor).
- *
- * The user pays $5 USDC — the contract atomically swaps USDC → $WORD
- * via Uniswap Universal Router and burns the $WORD in the same
- * transaction. Premium is bound to the wallet via `premium_users`.
+ * USDC checkout. The player sends the Premium price in USDC straight to
+ * our treasury on Base, and the server reads the transaction before
+ * unlocking anything. No contract, no approval, no token swap.
  *
  * Identity phase (M6): before the unlock tx fires, the user picks a
  * handle. This gives us a second durable anchor alongside the wallet
@@ -82,36 +95,31 @@ interface IdentityDraft {
  * sign-in. Users who are already signed in (profile with a handle
  * exists) skip straight to the tx.
  *
- * Tx steps:
- *   1. Quote — read WordOracle.getWordUsdPrice() client-side and floor
- *      `minWordOut` at 95% of the oracle-derived expected $WORD. The
- *      contract enforces the same 5% floor on-chain so the client only
- *      needs to stay inside it.
- *   2. Sign USDC permit — ERC-2612 EIP-712 signature over native Base
- *      USDC's domain (`name: "USD Coin"`, `version: "2"`). Authorizes
- *      GriddlePremium to pull exactly $5 USDC for one hour.
- *   3. Submit — call `unlockWithUsdc(deadline, v, r, s, minWordOut)`.
- *      Contract pulls USDC, swaps to $WORD, burns the proceeds, flips
- *      isPremium.
- *   4. Verify — POST `{txHash, handle, email}` to /api/premium/verify.
- *      The server reads the receipt, parses UnlockedWithUsdcSwap,
- *      validates the handle (profanity + shape), and upserts the
- *      premium_users row + the profile with the new identity anchors.
+ * Steps:
+ *   1. Prepare: make sure the wallet is on Base and holds enough USDC.
+ *   2. Pay: one ordinary USDC transfer.
+ *   3. Verify: POST `{txHash, handle, email}` to /api/premium/verify,
+ *      which checks the payment on-chain and records the purchase.
  */
 export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowProps) {
-  const { address, isConnected } = useAccount();
+  const { address, isConnected, chainId } = useAccount();
   const { disconnect } = useDisconnect();
   const publicClient = usePublicClient();
-  const { signTypedDataAsync } = useSignTypedData();
+  const { switchChainAsync } = useSwitchChain();
   const { writeContractAsync } = useWriteContract();
 
   const [phase, setPhase] = useState<Phase>('identity');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // 'stale_oracle' flags the specific StaleOraclePrice revert case so
-  // the error pane can render a retry button + a fiat nudge instead
-  // of the generic "Close" CTA. Any other error (user reject, RPC
-  // flake, handle collision) stays on 'generic'.
-  const [errorKind, setErrorKind] = useState<'generic' | 'stale_oracle'>('generic');
+  // True when the money has left the wallet but the server hasn't
+  // confirmed it. The error pane then offers to check again, never to
+  // pay again.
+  const [paidUnconfirmed, setPaidUnconfirmed] = useState(false);
+  // The chain has never seen the payment and enough time has passed that
+  // the network has probably dropped it.
+  const [looksLost, setLooksLost] = useState(false);
+  // The username form can appear after paying (name taken, or coming
+  // back to an unfinished payment), and must not ask for money then.
+  const [hasPaid, setHasPaid] = useState(false);
 
   // Identity form state. `handle` is the input value; `identityDraft`
   // is the submitted-to-unlock snapshot the tx path reads.
@@ -122,9 +130,8 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
   const [identityDraft, setIdentityDraft] = useState<IdentityDraft | null>(null);
   const [identityLoading, setIdentityLoading] = useState(true);
 
-  const premiumAddress = getGriddlePremiumAddress();
+  const treasury = getPremiumTreasuryAddress();
   const usdcAddress = getUsdcAddress();
-  const contractsReady = !!premiumAddress;
 
   // Guard against kicking off the unlock twice — StrictMode re-runs
   // the identity-to-idle effect, and a network hiccup could re-trigger
@@ -133,13 +140,13 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
 
   // Captures the on-chain txHash the moment `writeContractAsync`
   // resolves. If `/api/premium/verify` later returns 409 (handle
-  // collision) we MUST NOT re-run the permit + swap + burn path —
-  // the contract has no double-unlock guard, so the buyer would pay
-  // $5 USDC twice. On 409 we bounce to the identity form but keep
+  // collision) we MUST NOT run the payment again, or the buyer would
+  // pay twice. On 409 we bounce to the identity form but keep
   // this ref, and the retry path only re-calls the verify endpoint
   // with the new handle. A useRef (rather than useState) so a rapid
   // re-render after 409 doesn't briefly read an old snapshot.
   const paidTxHashRef = useRef<string | null>(null);
+  const sentAtRef = useRef(0);
 
   // Signals the user that the optional email they typed collided with
   // an existing profile — premium is still active, but the email
@@ -154,6 +161,12 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
     if (!isConnected || !address) return;
     let cancelled = false;
     setIdentityLoading(true);
+    if (!paidTxHashRef.current) {
+      const pending = readPending(address);
+      paidTxHashRef.current = pending?.txHash ?? null;
+      sentAtRef.current = pending?.sentAt ?? 0;
+    }
+    setHasPaid(paidTxHashRef.current !== null);
     (async () => {
       try {
         const res = await fetch('/api/profile');
@@ -197,7 +210,7 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
   //       landed on-chain payment
   //   (b) 409 recovery — called with the cached `paidTxHashRef` txHash
   //       after the user picks a new handle; does NOT re-run the
-  //       payment flow (the burn already settled on the first pass).
+  //       payment flow (the money already moved on the first pass).
   // Returns a discriminated result so the caller can branch on
   // handle-taken vs. success vs. generic failure without re-parsing
   // the Response.
@@ -209,7 +222,8 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
     ): Promise<
       | { kind: 'ok'; wallet: string; emailTaken: boolean }
       | { kind: 'handle_taken'; error: string }
-      | { kind: 'error'; error: string }
+      | { kind: 'rejected'; error: string }
+      | { kind: 'error'; error: string; notFound?: boolean }
     > => {
       let verifyResult: Response | null = null;
       for (let attempt = 0; attempt < 4; attempt++) {
@@ -243,8 +257,17 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       }
 
       if (!verifyResult.ok) {
-        const text = await verifyResult.text().catch(() => 'verify failed');
-        return { kind: 'error', error: text };
+        const data = (await verifyResult.json().catch(() => ({}))) as {
+          error?: string; code?: string;
+        };
+        return {
+          // The chain says this is not a valid payment (it failed, for
+          // example), so there is nothing left to wait for. Any other
+          // failure keeps the hash: the player may well have paid.
+          kind: data.code === 'payment_invalid' ? 'rejected' : 'error',
+          error: data.error ?? 'verify failed',
+          notFound: verifyResult.status === 404,
+        };
       }
 
       const body = (await verifyResult.json()) as { wallet: string; emailTaken?: boolean };
@@ -254,41 +277,63 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
   );
 
   // ────────────────────────────────────────────────────────────────
-  // 409 recovery — user picked a new handle after a collision. The
-  // payment has already landed on-chain (txHash is cached in
-  // paidTxHashRef), so we only need to re-hit the verify endpoint.
+  // Confirm a payment that has already been sent (txHash is cached in
+  // paidTxHashRef). Runs right after paying, after the user picks a new
+  // handle, when they tap "Check again", and when they come back to an
+  // unfinished payment. Never starts a payment.
   // ────────────────────────────────────────────────────────────────
-  const retryVerify = useCallback(async (draft: IdentityDraft) => {
-    const txHash = paidTxHashRef.current;
-    if (!txHash) {
-      // Shouldn't happen — the identity submit handler guards this —
-      // but defend against a rogue state by bailing loudly.
-      setErrorMessage('Lost track of the payment. Refresh to retry.');
-      setPhase('error');
-      return;
-    }
+  const confirmPayment = useCallback(async (draft: IdentityDraft) => {
+    let txHash = paidTxHashRef.current;
+    if (!txHash || !address) return;
+    setPaidUnconfirmed(false);
+    setLooksLost(false);
+    setErrorMessage(null);
     setPhase('verifying');
-    const result = await callVerify(txHash, draft);
+    // Give the chain time to include the payment. On a timeout the
+    // server check below still gets the final say.
+    const receipt = await publicClient
+      ?.waitForTransactionReceipt({ hash: txHash as `0x${string}`, timeout: 60_000 })
+      .catch(() => null);
+    // Speeding up a payment in the wallet replaces it with a new hash,
+    // and the first one never lands. Follow the one that did.
+    if (receipt && receipt.transactionHash !== txHash) {
+      txHash = receipt.transactionHash;
+      paidTxHashRef.current = txHash;
+      writePending(address, txHash, sentAtRef.current);
+    }
+    const result = await callVerify(txHash, draft).catch(
+      () => ({ kind: 'error' as const, error: 'network error', notFound: false }),
+    );
     if (result.kind === 'ok') {
       setEmailTakenNotice(result.emailTaken);
       paidTxHashRef.current = null;
+      writePending(address, null);
       setPhase('done');
       onUnlocked(result.wallet);
       return;
     }
     if (result.kind === 'handle_taken') {
       setHandleError(result.error);
-      // unlockStartedRef stays true — the on-chain tx is non-repeatable;
-      // this flag's only job was to gate the effect from calling
-      // handleUnlock again, and we never want it to do that anyway
-      // now that paidTxHashRef is set.
       setPhase('identity');
       return;
     }
-    setErrorMessage(result.error);
+    if (result.kind === 'rejected') {
+      paidTxHashRef.current = null;
+      writePending(address, null);
+      setErrorMessage('That payment didn’t go through. Close this window to try again.');
+    } else {
+      const lost = result.notFound === true && Date.now() - sentAtRef.current > LOST_AFTER_MS;
+      setPaidUnconfirmed(true);
+      setLooksLost(lost);
+      setErrorMessage(
+        lost
+          ? 'We can’t find your payment on Base. If your wallet shows it went through, check again. If it shows no payment, start over.'
+          : 'Your payment was sent, but we can’t confirm it yet. Checking again won’t charge you.',
+      );
+    }
     setPhase('error');
     trackEvent({ name: 'checkout_failed', method: 'crypto', reason: 'verify_failed' });
-  }, [callVerify, onUnlocked]);
+  }, [address, callVerify, onUnlocked, publicClient]);
 
   // ────────────────────────────────────────────────────────────────
   // Unlock tx — runs once phase transitions to 'idle' with a draft.
@@ -301,244 +346,113 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       setPhase('error');
       return;
     }
-    if (!premiumAddress || !publicClient) {
-      setErrorMessage('Crypto checkout is not configured yet.');
+    if (!publicClient) {
+      setErrorMessage('USDC checkout is not available right now. You can pay by card instead.');
       setPhase('error');
       return;
     }
 
     // Phase mirror that the catch can read synchronously — setPhase is
     // async and `phase` from useState would be stale on the first throw.
-    let currentPhase: Phase = 'idle';
+    let currentPhase: Phase = 'preparing';
 
     try {
-      // --- Step 1: quote + floor minWordOut ------------------------------
-      currentPhase = 'quoting';
-      setPhase('quoting');
-
-      const [oracleAddress, unlockUsd, usdcAmount] = await Promise.all([
-        publicClient.readContract({
-          address: premiumAddress,
-          abi: griddlePremiumAbi,
-          functionName: 'oracle',
-        }),
-        publicClient.readContract({
-          address: premiumAddress,
-          abi: griddlePremiumAbi,
-          functionName: 'UNLOCK_USD',
-        }),
-        publicClient.readContract({
-          address: premiumAddress,
-          abi: griddlePremiumAbi,
-          functionName: 'USDC_UNLOCK_AMOUNT',
-        }),
-      ]);
-
-      const [price, updatedAt] = await publicClient.readContract({
-        address: oracleAddress as `0x${string}`,
-        abi: wordOracleAbi,
-        functionName: 'getWordUsdPrice',
+      setPhase('preparing');
+      if (chainId !== base.id) await switchChainAsync({ chainId: base.id });
+      const balance = await publicClient.readContract({
+        address: usdcAddress,
+        abi: erc20Abi,
+        functionName: 'balanceOf',
+        args: [address],
       });
-
-      if (price === 0n) {
-        throw new Error('Oracle returned zero price. Try again in a moment.');
+      if (balance < PREMIUM_PRICE_USDC) {
+        throw new CheckoutError(
+          `This wallet needs ${PREMIUM_PRICE_USD} USDC on Base. You can also pay by card.`,
+        );
       }
 
-      // Pre-flight the staleness check that GriddlePremium runs on-chain
-      // at `unlockWithUsdc`. Without this, if the LHAW market-cap cron
-      // falls behind >5 minutes, the user signs a permit and then the
-      // tx reverts — they see a cryptic wallet-level error and no money
-      // moved. Checking client-side means we bail before the signature
-      // prompt and can show a retry-friendly message. Uses the latest
-      // block's timestamp (matches what the contract sees) rather than
-      // Date.now() to avoid clock-skew false positives.
-      const latestBlock = await publicClient.getBlock();
-      if (latestBlock.timestamp - updatedAt > MAX_ORACLE_AGE_SECONDS) {
-        throw new StaleOracleError();
-      }
-
-      // Mirror the contract's floor:
-      //     expected   = (UNLOCK_USD * 1e18) / price      (18-dec $WORD wei)
-      //     minWordOut = expected * 95 / 100              (5% slippage floor)
-      // Client can send any value >= minWordOut; contract reverts otherwise.
-      const expected = (unlockUsd * 10n ** 18n) / price;
-      const minWordOut = (expected * 95n) / 100n;
-
-      // --- Step 2: sign USDC permit --------------------------------------
-      currentPhase = 'signing';
-      setPhase('signing');
-
-      const [nonce, tokenName, tokenVersion] = await Promise.all([
-        publicClient.readContract({
-          address: usdcAddress,
-          abi: usdcAbi,
-          functionName: 'nonces',
-          args: [address],
-        }),
-        publicClient.readContract({
-          address: usdcAddress,
-          abi: usdcAbi,
-          functionName: 'name',
-        }),
-        publicClient
-          .readContract({
-            address: usdcAddress,
-            abi: usdcAbi,
-            functionName: 'version',
-          })
-          .catch(() => '2'), // native Base USDC's EIP-712 domain version is "2"
-      ]);
-
-      const deadline = BigInt(Math.floor(Date.now() / 1000) + 3600);
-
-      const signature = await signTypedDataAsync({
-        domain: {
-          name: tokenName,
-          version: tokenVersion,
-          chainId: CHAIN_ID,
-          verifyingContract: usdcAddress,
-        },
-        types: {
-          Permit: [
-            { name: 'owner', type: 'address' },
-            { name: 'spender', type: 'address' },
-            { name: 'value', type: 'uint256' },
-            { name: 'nonce', type: 'uint256' },
-            { name: 'deadline', type: 'uint256' },
-          ],
-        },
-        primaryType: 'Permit',
-        message: {
-          owner: address,
-          spender: premiumAddress,
-          value: usdcAmount,
-          nonce,
-          deadline,
-        },
-      });
-
-      const sig = signature.slice(2);
-      const r = (`0x${sig.slice(0, 64)}`) as `0x${string}`;
-      const s = (`0x${sig.slice(64, 128)}`) as `0x${string}`;
-      const v = parseInt(sig.slice(128, 130), 16);
-
-      // --- Step 3: submit tx --------------------------------------------
-      currentPhase = 'submitting';
-      setPhase('submitting');
-
+      currentPhase = 'paying';
+      setPhase('paying');
       trackEvent({ name: 'checkout_started', method: 'crypto' });
-
       const txHash = await writeContractAsync({
-        address: premiumAddress,
-        abi: griddlePremiumAbi,
-        functionName: 'unlockWithUsdc',
-        args: [deadline, v, r, s, minWordOut],
+        address: usdcAddress,
+        abi: erc20Abi,
+        functionName: 'transfer',
+        args: [treasury, PREMIUM_PRICE_USDC],
+        chainId: base.id,
       });
 
-      // Cache the hash BEFORE the verify call so a 409 never loses it.
-      // From this point on any re-submit from the identity form takes
-      // the retryVerify path — handleUnlock will never run again for
-      // this component instance (guarded by the paidTxHashRef check
-      // in the phase effect below).
+      // From here on the money has moved. Save the hash first, then only
+      // ever confirm; handleUnlock never runs again for this payment.
       paidTxHashRef.current = txHash;
-
-      // --- Step 4: verify server-side -----------------------------------
-      currentPhase = 'verifying';
-      setPhase('verifying');
-
-      const result = await callVerify(txHash, draft);
-
-      if (result.kind === 'handle_taken') {
-        setHandleError(result.error);
-        setPhase('identity');
-        return;
-      }
-
-      if (result.kind === 'error') {
-        throw new Error(`Server verify failed: ${result.error}`);
-      }
-
-      setEmailTakenNotice(result.emailTaken);
-      paidTxHashRef.current = null;
-      setPhase('done');
-      onUnlocked(result.wallet);
+      sentAtRef.current = Date.now();
+      writePending(address, txHash, sentAtRef.current);
+      setHasPaid(true);
     } catch (err) {
       let reason: string = 'unknown';
-      if (err instanceof StaleOracleError) {
-        setErrorKind('stale_oracle');
-        setErrorMessage(
-          'The $WORD price feed is catching up. This usually clears within a minute — try again, or pay with card instead.',
-        );
-        reason = 'stale_oracle';
+      const message = err instanceof Error ? err.message : '';
+      const isUserReject =
+        err instanceof Error &&
+        (err.name === 'UserRejectedRequestError' || /rejected|denied/i.test(message));
+      // Zombie wagmi connector from stale cookie storage — see the
+      // rationale in AutoConnectMiniapp. Forcing disconnect here lets
+      // the auto-reconnect effect re-fire with a real Farcaster
+      // connector on next tick.
+      if (/getChainId is not a function/i.test(message)) {
+        disconnect();
+        setErrorMessage('Wallet connection hiccup. Close this window and try again in a moment.');
+        reason = 'zombie_connector';
+      } else if (err instanceof CheckoutError) {
+        setErrorMessage(message);
+        reason = 'insufficient_usdc';
+      } else if (isUserReject) {
+        setErrorMessage('Payment cancelled. You haven’t been charged.');
+        reason = 'user_rejected';
       } else {
-        const message = err instanceof Error ? err.message : 'unlock failed';
-        // Zombie wagmi connector from stale cookie storage — see the
-        // rationale in AutoConnectMiniapp. Forcing disconnect here lets
-        // the auto-reconnect effect re-fire with a real Farcaster
-        // connector on next tick; showing a targeted "try again"
-        // message instead of the raw stack keeps the user moving.
-        const isZombieConnector =
-          err instanceof Error && /getChainId is not a function/i.test(err.message);
-        setErrorKind('generic');
-        if (isZombieConnector) {
-          disconnect();
-          setErrorMessage('Wallet connection hiccup — tap Unlock again in a moment.');
-          reason = 'zombie_connector';
-        } else {
-          setErrorMessage(message);
-          const isUserReject =
-            err instanceof Error &&
-            (err.name === 'UserRejectedRequestError' || /rejected|denied|user rejected/i.test(err.message));
-          if (isUserReject) reason = 'user_rejected';
-          else if (currentPhase === 'quoting') reason = 'quote_failed';
-          else if (currentPhase === 'signing') reason = 'sign_failed';
-          else if (currentPhase === 'submitting') reason = 'submit_failed';
-          else if (currentPhase === 'verifying') reason = 'verify_failed';
-        }
+        console.error('[PremiumCryptoFlow] payment failed', err);
+        setErrorMessage('We couldn’t start the payment. Check your wallet before you try again.');
+        reason = currentPhase === 'paying' ? 'submit_failed' : 'prepare_failed';
       }
       trackEvent({ name: 'checkout_failed', method: 'crypto', reason });
       setPhase('error');
+      return;
     }
-  }, [address, disconnect, isConnected, onUnlocked, premiumAddress, publicClient, signTypedDataAsync, usdcAddress, writeContractAsync, callVerify]);
+
+    await confirmPayment(draft);
+  }, [address, chainId, confirmPayment, disconnect, isConnected, publicClient, switchChainAsync, treasury, usdcAddress, writeContractAsync]);
 
   // Effect that reacts to phase='idle' with an identity draft:
   //
   //   - First submit: no txHash cached → run the full handleUnlock
-  //     (quote → permit → swap → verify). unlockStartedRef prevents
+  //     (prepare → pay → verify). unlockStartedRef prevents
   //     StrictMode's double-invoke from submitting twice.
   //
-  //   - After 409: paidTxHashRef already holds the on-chain hash →
-  //     retryVerify only. This is the invariant that prevents the
+  //   - Already paid: paidTxHashRef holds the on-chain hash →
+  //     confirmPayment only. This is the invariant that prevents the
   //     double-charge: handleUnlock is NEVER called once paidTxHashRef
   //     is set.
   useEffect(() => {
     if (phase !== 'idle') return;
     if (!identityDraft) return;
-    if (!isConnected || !contractsReady) return;
+    if (!isConnected) return;
     if (paidTxHashRef.current) {
-      // Retry path — the payment already landed. Fire and forget;
-      // retryVerify manages its own phase transitions.
-      retryVerify(identityDraft);
+      // The payment already left the wallet. Fire and forget;
+      // confirmPayment manages its own phase transitions.
+      void confirmPayment(identityDraft);
       return;
     }
     if (unlockStartedRef.current) return;
     unlockStartedRef.current = true;
     handleUnlock(identityDraft);
-  }, [phase, identityDraft, isConnected, contractsReady, handleUnlock, retryVerify]);
+  }, [phase, identityDraft, isConnected, handleUnlock, confirmPayment]);
 
-  // Retry entry point from the stale-oracle error pane. Safe because
-  // the staleness check lives in the quoting phase — we throw BEFORE
-  // signing the permit and BEFORE writeContractAsync fires, so
-  // paidTxHashRef is still null and handleUnlock is re-entrant. Reset
-  // the unlock-started ref and bounce phase through 'idle' so the
-  // existing phase effect re-invokes handleUnlock with the same draft.
-  const retryQuote = useCallback(() => {
-    if (!identityDraft) return;
-    setErrorMessage(null);
-    setErrorKind('generic');
-    unlockStartedRef.current = false;
-    setPhase('idle');
-  }, [identityDraft]);
+  // Forget a payment the network dropped. Closes checkout rather than
+  // paying straight away, so a second payment is always a fresh choice.
+  const startOver = () => {
+    if (address) writePending(address, null);
+    paidTxHashRef.current = null;
+    onCancel();
+  };
 
   const handleIdentitySubmit = (ev: React.FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
@@ -568,14 +482,12 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
         return 'Pick a username';
       case 'idle':
         return 'Preparing…';
-      case 'quoting':
-        return 'Getting today’s $WORD price…';
-      case 'signing':
-        return 'Sign the $5 USDC permit in your wallet';
-      case 'submitting':
-        return 'Swapping USDC → $WORD and burning…';
+      case 'preparing':
+        return 'Checking your wallet…';
+      case 'paying':
+        return `Approve the ${PREMIUM_PRICE_LABEL} USDC payment in your wallet`;
       case 'verifying':
-        return 'Confirming the burn…';
+        return 'Confirming your payment…';
       case 'done':
         return 'Premium unlocked!';
       case 'error':
@@ -597,7 +509,9 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
             Choose your username
           </h3>
           <p className="text-xs font-medium text-gray-500 text-center">
-            Locks in your leaderboard identity before you pay. Add an email to claim premium on any device.
+            {hasPaid
+              ? 'Your payment is in. Pick a username to finish. You won’t be charged again.'
+              : 'This is your name on the leaderboard. Add an email to use Premium on any device.'}
           </p>
         </div>
 
@@ -667,7 +581,7 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
                 type="submit"
                 className="flex-1 rounded-md bg-accent text-white px-3 py-2 text-sm font-bold hover:bg-accent/90 transition-colors"
               >
-                Continue to pay
+                {hasPaid ? 'Finish' : 'Continue to pay'}
               </button>
             </div>
           </form>
@@ -691,25 +605,21 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
           Your email was already on another Griddle account, so we didn’t save it to this profile. You can still claim premium here.
         </p>
       )}
-      {phase === 'error' && errorKind === 'stale_oracle' && (
-        <div className="flex flex-col items-stretch gap-2 w-full max-w-xs">
-          <button
-            type="button"
-            onClick={retryQuote}
-            className="rounded-md bg-accent text-white px-3 py-2 text-sm font-bold hover:bg-accent/90 transition-colors"
-          >
-            Try again
-          </button>
-          <button
-            type="button"
-            onClick={onCancel}
-            className="text-[12px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
-          >
-            Pay with card instead
-          </button>
-        </div>
+      {phase === 'error' && paidUnconfirmed && identityDraft && (
+        <button
+          type="button"
+          onClick={() => void confirmPayment(identityDraft)}
+          className="btn-accent text-sm"
+        >
+          Check again
+        </button>
       )}
-      {phase === 'error' && errorKind === 'generic' && (
+      {phase === 'error' && looksLost && (
+        <button type="button" onClick={startOver} className="btn-secondary text-sm">
+          Start over
+        </button>
+      )}
+      {phase === 'error' && (
         <button type="button" onClick={onCancel} className="btn-secondary text-sm">
           Close
         </button>

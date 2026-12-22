@@ -2,8 +2,9 @@
 
 A fiat purchase becomes premium in exactly one place: the
 `checkout.session.completed` webhook at `/api/stripe/webhook`. Every
-other mechanism in the system — the `griddle:escrow-retries` queue, the
-`EscrowBurned` / `EscrowRefunded` scan — starts from a row that webhook
+other mechanism in the system — the `griddle:escrow-retries` queue and the
+`EscrowBurned` / `EscrowRefunded` scan, which only serve sales made
+before M6-one-premium — starts from a row that webhook
 already wrote. If the webhook never fires, none of them can help,
 because there is nothing for them to advance.
 
@@ -22,7 +23,8 @@ A session counts as recorded when **either**:
 - `premium_users.external_id` equals `keccak256(session.id)` — the
   wallet path, and the row that actually grants premium; or
 - `profiles.stripe_session_id` equals the session id — the email-only
-  path, whose premium lives in a session KV key.
+  path. Premium is on that profile, and in a session KV key for the
+  browser that paid.
 
 Both tables are checked because the wallet path's `profiles` write is
 deliberately non-fatal, so it can be absent from an otherwise healthy
@@ -32,9 +34,7 @@ Outcomes per gap:
 
 | Outcome | Meaning | Action |
 | --- | --- | --- |
-| `healed` | Row written, escrow opened. | None. |
-| `healed_escrow_deferred` | Row written, buyer has premium, escrow queued for retry. | None; the queue drains next hour. |
-| `healed_escrow_unqueued` | Row written, buyer has premium, but the escrow neither opened nor reached the retry queue. | Open the escrow by hand. Nothing will retry this on its own. |
+| `healed` | Row written, buyer has premium. | None. |
 | `heal_failed` | Nothing written. Buyer still has nothing. | Investigate now. |
 | `heal_deferred` | Not attempted this run — heal budget spent, or the charge could not be read. | None; the next run retries it. A gap that stays `heal_deferred` across several runs is not transient: read its detail line. |
 | `needs_manual_refund` | Wallet already premium from another purchase or grant. | Refund the duplicate charge in Stripe. |
@@ -45,8 +45,7 @@ Two states are deliberately **not** gaps and never appear in the list:
 - **Charged within the last 15 minutes.** The window is measured from
   the charge, not from the checkout session, because a buyer can hold
   an open session for an hour and pay seconds before the cron runs.
-  Judging by session age would race a webhook still in flight and
-  could put two `unlockForUser` calls on the chain at once.
+  Judging by session age would report a webhook still in flight.
 - **Refunded or disputed.** A Checkout Session reports
   `payment_status: 'paid'` forever, including after a full refund, so
   the charge behind it is what gets checked. Money that went back is

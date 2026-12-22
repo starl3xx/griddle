@@ -39,7 +39,7 @@ const LazyConnectFlow = dynamic(() => import('@/components/LazyConnectFlow'), {
 
 /**
  * Same lazy-import reasoning as LazyConnectFlow: the crypto unlock flow
- * brings in permit signing + contract writes on top of the connect bundle.
+ * brings in the USDC payment on top of the connect bundle.
  * Only loaded when the user actually clicks "Pay with crypto" — non-paying
  * users never see any of the wagmi/viem write path code.
  */
@@ -1033,7 +1033,7 @@ export default function GameClient({
   const handleUnlockCrypto = useCallback(() => {
     trackEvent({ name: 'upgrade_clicked', method: 'crypto' });
     // checkout_started fires from PremiumCryptoFlow at the actual
-    // permit-signed / tx-broadcast moment, not here — otherwise it
+    // moment the wallet is asked to pay, not here — otherwise it
     // would be redundant with upgrade_clicked in the same tick and
     // would blend different semantics with the fiat path (which
     // fires started only after Stripe session creation succeeds).
@@ -1503,6 +1503,7 @@ export default function GameClient({
           sessionWallet={sessionWallet}
           forceHostedFiat={inMiniApp}
           onClose={() => setPremiumGate(null)}
+          signedIn={profile !== null}
           onUnlockCrypto={handleUnlockCrypto}
           onUnlockFiat={handleUnlockFiatHosted}
           onUpgradeClickedFiat={handleUpgradeClickedFiat}

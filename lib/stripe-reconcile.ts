@@ -1,21 +1,14 @@
 import { getStripe } from '@/lib/stripe';
 import { isValidAddress } from '@/lib/address';
 import { isValidEmail, normalizeEmail } from '@/lib/email';
-import {
-  externalIdForStripe,
-  openEscrowForFiatSession,
-  ESCROW_RETRY_KEY,
-  FIAT_ESCROW_USD,
-} from '@/lib/contracts/escrowSigner';
-import { quoteWordForUsd } from '@/lib/contracts/quoteWord';
+import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
 import {
   findRecordedStripeSessions,
   getPremiumRowByWallet,
   recordFiatUnlock,
 } from '@/lib/db/queries';
-import { kv } from '@/lib/kv';
 import type Stripe from 'stripe';
-import type { Address, Hex } from 'viem';
+import type { Address } from 'viem';
 
 /**
  * Stripe → DB reconciliation.
@@ -43,15 +36,13 @@ export const RECONCILE_LOOKBACK_DAYS = 7;
 
 /** Payments charged more recently than this are skipped. Measured from
  *  the charge, not from the checkout session, which is created when
- *  the buyer opens the page. The webhook fires within seconds, but a
- *  retry storm or a slow on-chain open can leave a legitimate purchase
- *  briefly unrecorded, and racing it risks two concurrent
- *  `unlockForUser` calls. */
+ *  the buyer opens the page. The webhook fires within seconds, but
+ *  Stripe retries can leave a legitimate purchase briefly unrecorded,
+ *  and that is not a gap worth an alert. */
 export const RECONCILE_GRACE_MINUTES = 15;
 
-/** Heals per run. Each one sends a transaction and waits for it, so
- *  this bounds our share of the cron's `maxDuration`. A backlog drains
- *  over consecutive hours. */
+/** Heals per run. Bounds our share of the cron's `maxDuration`. A
+ *  backlog drains over consecutive hours. */
 export const RECONCILE_MAX_HEALS_PER_RUN = 5;
 
 /** Stripe pages to walk, at 100 sessions each. At Griddle's volume one
@@ -62,14 +53,6 @@ const MAX_STRIPE_PAGES = 5;
 export type GapOutcome =
   /** Row written, buyer has premium. */
   | 'healed'
-  /** Row written, but the on-chain escrow did not open; queued for the
-   *  existing retry drain. The buyer HAS premium. */
-  | 'healed_escrow_deferred'
-  /** Row written and the buyer HAS premium, but the escrow neither
-   *  opened nor reached the retry queue. Nothing will pick this up on
-   *  its own: the row makes the session look recorded to the next run,
-   *  and the drain never saw the job. Needs a person. */
-  | 'healed_escrow_unqueued'
   /** Could not write the row. The buyer still has nothing. */
   | 'heal_failed'
   /** Not attempted this run — the per-run heal budget was spent, or the
@@ -77,8 +60,7 @@ export type GapOutcome =
    *  it automatically. No action needed. */
   | 'heal_deferred'
   /** The wallet already holds premium from a different purchase or
-   *  grant. Healing would pull stockpile $WORD for nothing; a human
-   *  should refund the duplicate charge. */
+   *  grant. A human should refund the duplicate charge. */
   | 'needs_manual_refund'
   /** Anonymous buyer, no wallet to attach premium to. Not healable
    *  from here — see the note in `reconcileStripeSessions`. */
@@ -92,7 +74,6 @@ export interface ReconcileGap {
   amountTotal: number | null;
   outcome: GapOutcome;
   detail?: string;
-  escrowOpenTx?: string | null;
 }
 
 export interface ReconcileSummary {
@@ -237,19 +218,15 @@ async function loadPaymentFacts(session: Stripe.Checkout.Session): Promise<Payme
 /**
  * Re-run the webhook's fulfillment for one wallet-path session.
  *
- * Deliberately built from the same primitives the webhook calls rather
- * than by refactoring the webhook itself: that route is the live
- * payment path, and the ordering inside it (duplicate-payment guard
- * BEFORE any on-chain work) is load-bearing. The guard is repeated
- * here for the same reason it exists there — an escrow opened against
- * a wallet that is already premium spends stockpile $WORD that no row
- * will ever account for.
+ * Built from the same primitives the webhook calls, including its
+ * duplicate-payment guard: a wallet that is already premium keeps the
+ * row it has.
  */
 async function healWalletSession(
   session: Stripe.Checkout.Session,
   wallet: Address,
   email: string | null,
-): Promise<{ outcome: GapOutcome; detail?: string; escrowOpenTx?: Hex | null }> {
+): Promise<{ outcome: GapOutcome; detail?: string }> {
   const externalId = externalIdForStripe(session.id);
 
   const existing = await getPremiumRowByWallet(wallet);
@@ -260,87 +237,19 @@ async function healWalletSession(
     };
   }
 
-  let escrowOpenTx: Hex | null = null;
-  let wordAmount: bigint | null = null;
-  let escrowStatus: 'pending' | null = null;
-  let escrowDetail: string | undefined;
-
-  try {
-    wordAmount = await quoteWordForUsd(FIAT_ESCROW_USD);
-    const result = await openEscrowForFiatSession({
-      user: wallet,
-      wordAmount,
-      stripeSessionId: session.id,
-    });
-    escrowOpenTx = result.txHash;
-    escrowStatus = 'pending';
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (/EscrowAlreadyExists/i.test(message)) {
-      // A previous attempt landed the unlockForUser tx and then failed
-      // before its DB write. The chain is already correct.
-      escrowStatus = 'pending';
-    } else {
-      escrowDetail = message;
-    }
-  }
-
-  // The row is what grants premium, so it is written whether or not the
-  // escrow opened — exactly as the webhook does. A buyer waiting on
-  // their purchase must not wait on the chain as well.
   try {
     await recordFiatUnlock({
       stripeSessionId: session.id,
       wallet,
-      escrowOpenTx,
       externalId,
-      wordAmount,
-      escrowStatus,
+      amountCents: session.amount_total,
       email,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { outcome: 'heal_failed', detail: message };
   }
-
-  if (escrowStatus === null) {
-    // Row exists now, so the existing retry drain (which UPDATEs by
-    // wallet) can finish the on-chain half on its next pass.
-    //
-    // This enqueue is the ONLY thing that will ever reopen the escrow.
-    // The row we just wrote makes the session look recorded, so the
-    // next reconcile run skips it, and the drain only ever sees jobs
-    // that reached the queue. A swallowed failure here would strand
-    // the escrow forever behind a reassuring 'deferred' label, so the
-    // failure is surfaced as its own outcome instead.
-    try {
-      await kv.lpush(
-        ESCROW_RETRY_KEY,
-        JSON.stringify({
-          stripeSessionId: session.id,
-          wallet,
-          externalId,
-          enqueuedAt: Date.now(),
-          reason: `reconcile: ${escrowDetail ?? 'escrow open failed'}`,
-        }),
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error('[reconcile] retry enqueue failed — escrow stranded', {
-        stripeSessionId: session.id,
-        wallet,
-        message,
-      });
-      return {
-        outcome: 'healed_escrow_unqueued',
-        detail: `escrow open failed (${escrowDetail ?? 'unknown'}) and retry enqueue failed (${message})`,
-        escrowOpenTx: null,
-      };
-    }
-    return { outcome: 'healed_escrow_deferred', detail: escrowDetail, escrowOpenTx: null };
-  }
-
-  return { outcome: 'healed', escrowOpenTx };
+  return { outcome: 'healed' };
 }
 
 /**
@@ -424,9 +333,7 @@ export async function reconcileStripeSessions(options?: {
     // moment the checkout page opened. A buyer can sit on an open
     // session for an hour and pay ten seconds before this cron runs;
     // judged by `created` that purchase looks long settled, and we
-    // would race a webhook that is still in flight — two concurrent
-    // `unlockForUser` calls, one of which reverts after broadcast and
-    // leaves a dead tx hash on the row.
+    // would report a webhook that is merely still in flight.
     const paidAt = facts.paidAt;
     if (paidAt > graceCutoff) {
       skippedInFlight += 1;
@@ -460,13 +367,7 @@ export async function reconcileStripeSessions(options?: {
     try {
       const result = await healWalletSession(session, wallet, email);
       gaps.push({ ...base, ...result });
-      if (
-        result.outcome === 'healed' ||
-        result.outcome === 'healed_escrow_deferred' ||
-        result.outcome === 'healed_escrow_unqueued'
-      ) {
-        gapsHealed += 1;
-      }
+      if (result.outcome === 'healed') gapsHealed += 1;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error('[reconcile] heal threw', { stripeSessionId: session.id, message });

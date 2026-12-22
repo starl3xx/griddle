@@ -22,7 +22,7 @@ export type FunnelEvent =
   | { name: 'premium_gate_shown'; feature: 'leaderboard' | 'archive' | 'premium' }
   /** User clicked an unlock button in the premium gate. */
   | { name: 'upgrade_clicked'; method: 'crypto' | 'fiat' }
-  /** Checkout session created (fiat) or crypto permit-burn initiated. */
+  /** Checkout session created (fiat) or USDC payment requested. */
   | { name: 'checkout_started'; method: 'crypto' | 'fiat' }
   /**
    * Checkout successfully completed. Emitted server-side (Stripe

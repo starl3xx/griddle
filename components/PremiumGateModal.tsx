@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { Crown, ArrowLeft, CircleNotch } from '@phosphor-icons/react';
+import { PREMIUM_PRICE_LABEL, PREMIUM_PRICE_USD, SUBSTRATE_LIVE } from '@/lib/premium';
 
 /**
  * Lazy-load the Stripe SDK chunk so non-paying users never pull it.
@@ -24,11 +25,13 @@ interface PremiumGateModalProps {
   feature: 'leaderboard' | 'archive' | 'premium';
   /**
    * Wallet address currently bound to this session, or null. The
-   * crypto tile requires a wallet (permit signing); fiat works either
+   * crypto tile requires a wallet to pay from; fiat works either
    * way — the webhook writes session-premium for anonymous buyers and
    * premium_users for wallet-connected ones.
    */
   sessionWallet: string | null;
+  /** True when the session is bound to a profile. */
+  signedIn: boolean;
   /**
    * When true, the fiat tile bypasses the embed and calls `onUnlockFiat`
    * directly (hosted Stripe Checkout redirect). Set to true inside the
@@ -89,6 +92,7 @@ type Step = 'tiles' | 'embed' | 'confirming';
 export function PremiumGateModal({
   feature,
   sessionWallet,
+  signedIn,
   forceHostedFiat,
   onClose,
   onUnlockCrypto,
@@ -115,7 +119,7 @@ export function PremiumGateModal({
     ? 'Premium unlocks every day’s ranked leaderboard. See who solved fastest and how you stack up.'
     : feature === 'archive'
       ? 'Premium unlocks the full puzzle archive. Replay any past day and climb its leaderboard.'
-      : 'Unlock leaderboards, the full archive, streak protection, and unassisted mode. One-time, no subscription.';
+      : 'Unlock leaderboards, the full archive, streak protection, and unassisted mode.';
 
   const handleFiatClick = async () => {
     setFiatError(null);
@@ -242,7 +246,7 @@ export function PremiumGateModal({
               {step === 'tiles' ? headline : step === 'embed' ? 'Pay with card' : 'Confirming payment…'}
             </h2>
             <p className="text-sm font-medium text-gray-500 mt-0.5">
-              Griddle Premium — one-time unlock
+              {PREMIUM_PRICE_LABEL} once. No subscription.
             </p>
           </div>
           <button
@@ -275,20 +279,21 @@ export function PremiumGateModal({
               <Benefit>Full puzzle archive</Benefit>
               <Benefit>Personal stats dashboard</Benefit>
               <Benefit>Streak protection + unassisted mode</Benefit>
+              {SUBSTRATE_LIVE && <Benefit>Premium in Substrate too</Benefit>}
             </ul>
 
-            <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={onUnlockCrypto}
                 className="rounded-md border-2 border-brand bg-brand-50 dark:bg-brand-900/30 px-3 py-3 text-left hover:bg-brand-100 dark:hover:bg-brand-900/50 transition-colors"
               >
                 <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                  Pay with crypto (USDC)
+                  Pay with USDC
                 </div>
-                <div className="text-xl font-black text-gray-900 dark:text-gray-100 tabular-nums mt-0.5">$5</div>
+                <div className="text-xl font-black text-gray-900 dark:text-gray-100 tabular-nums mt-0.5">{PREMIUM_PRICE_LABEL}</div>
                 <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400 mt-0.5">
-                  {sessionWallet ? 'Swapped to $WORD and burned' : 'Connect wallet, then pay'}
+                  {sessionWallet ? `${PREMIUM_PRICE_USD} USDC on Base` : 'Connect wallet, then pay'}
                 </div>
               </button>
 
@@ -301,7 +306,7 @@ export function PremiumGateModal({
                 <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
                   Pay with card
                 </div>
-                <div className="text-xl font-black text-gray-900 dark:text-gray-100 tabular-nums mt-0.5">$6</div>
+                <div className="text-xl font-black text-gray-900 dark:text-gray-100 tabular-nums mt-0.5">{PREMIUM_PRICE_LABEL}</div>
                 <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400 mt-0.5">
                   {fiatSubmitting
                     ? 'Opening checkout…'
@@ -324,9 +329,11 @@ export function PremiumGateModal({
               </div>
             )}
 
-            <p className="text-[11px] font-medium text-gray-400 text-center mt-3">
-              One-time, no subscription.
-            </p>
+            {!sessionWallet && !signedIn && (
+              <p className="text-[11px] font-medium text-gray-500 dark:text-gray-400 text-center mt-3">
+                Have an account? Sign in before you pay, so Premium follows you to other devices.
+              </p>
+            )}
           </>
         )}
 

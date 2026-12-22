@@ -1,18 +1,14 @@
 /**
- * Revenue calculation assumptions used by the admin dashboard's Pulse
- * and Revenue views. Kept isolated so the operator can update these
- * without touching query code when pricing changes.
+ * Revenue assumptions for the admin Pulse and Revenue views.
  *
- * Crypto path (M5-usdc-premium): `premium_users.usdc_amount` carries
- * the actual USDC received per unlock, so crypto revenue is computed
- * exactly from that column — this constant is only the FALLBACK when
- * `usdc_amount` is null (legacy rows from before the USDC swap ship).
- *
- * Fiat path: fixed $6 one-time price.
+ * Every sale since M6-one-premium stores what was actually paid in
+ * `premium_users.usdc_amount` (dollars, for card and USDC alike), so
+ * these only fill in older rows where that column is null. Do not change
+ * them when the price changes: they describe past sales.
  */
 
-/** Fallback USD value assumed for a crypto unlock when `usdc_amount` is NULL. */
+/** Crypto unlocks from before the amount was recorded. */
 export const CRYPTO_FALLBACK_USD = 6;
 
-/** Fixed fiat premium price (one-time purchase). */
-export const FIAT_PRICE_USD = 6;
+/** Card sales from before the amount was recorded, all charged $6. */
+export const FIAT_FALLBACK_USD = 6;

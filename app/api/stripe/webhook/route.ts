@@ -1,44 +1,32 @@
 import { NextResponse } from 'next/server';
 import { getStripe, STRIPE_WEBHOOK_SECRET } from '@/lib/stripe';
-import { getPremiumRowByWallet, recordFiatUnlock } from '@/lib/db/queries';
+import { getPremiumRowByWallet, getProfileWallet, recordFiatUnlock } from '@/lib/db/queries';
 import { setSessionPremium } from '@/lib/session-premium';
+import { getSessionProfile } from '@/lib/session-profile';
 import { recordFunnelEvent } from '@/lib/funnel/record';
 import { isValidSessionId } from '@/lib/session';
 import { isValidAddress } from '@/lib/address';
 import { isValidEmail, normalizeEmail } from '@/lib/email';
-import {
-  openEscrowForFiatSession,
-  externalIdForStripe,
-  ESCROW_RETRY_KEY,
-  FIAT_ESCROW_USD,
-} from '@/lib/contracts/escrowSigner';
-import { quoteWordForUsd } from '@/lib/contracts/quoteWord';
-import { kv } from '@/lib/kv';
+import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
 import type Stripe from 'stripe';
-import type { Address, Hex } from 'viem';
+import type { Address } from 'viem';
 
 /**
  * POST /api/stripe/webhook
  *
  * Handles Stripe events. On `checkout.session.completed`:
  *
- *   1. If metadata includes a wallet, compute the $WORD amount via the
- *      oracle, open an on-chain escrow by calling `unlockForUser` from
- *      the escrow manager EOA, and write the `premium_users` row with
- *      the open-tx hash + external id + escrow_status='pending'. The
- *      sync-escrow-burns cron later flips the row to 'burned' or
- *      'refunded' once the contract event lands.
+ *   1. If the buyer has a wallet, connected now or saved on the account
+ *      they are signed in to, write the `premium_users` row.
  *
- *   2. If the on-chain call fails for any reason, the DB row is still
- *      written (escrow telemetry null) and a retry entry is enqueued
- *      to `griddle:escrow-retries`. We still return 200 to Stripe —
- *      idempotency is guaranteed by the contract's `EscrowAlreadyExists`
- *      check, so the retry cron can replay safely.
+ *   2. If not, set `griddle:session-premium:{sessionId}` in Upstash so
+ *      the buyer's browser has Premium immediately, and record the
+ *      purchase on their profile so signing in by email carries it to
+ *      other devices. /api/premium/migrate moves it to a wallet if they
+ *      connect one later.
  *
- *   3. If metadata has no wallet (anonymous fiat buyer), set
- *      `griddle:session-premium:{sessionId}` in Upstash so the buyer's
- *      current browser tab sees premium immediately. No contract call —
- *      the user migrates to a wallet later via /api/premium/migrate.
+ * Nothing here touches the chain. Sales made before M6-one-premium
+ * opened a $WORD escrow; the sync-escrow-burns cron still settles those.
  *
  * The session id in metadata was set by the checkout route server-side
  * from the `x-session-id` header — it matches the buyer's current
@@ -117,43 +105,34 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   try {
-    if (wallet) {
-      // Short-circuit duplicate payments BEFORE any on-chain work.
-      // If the wallet already has a premium_users row (prior crypto
-      // unlock, admin grant, or earlier fiat), `recordFiatUnlock`'s
-      // `onConflictDoNothing` would drop the new DB insert — but if we
-      // had already opened the on-chain escrow, that $WORD would be
-      // pulled from the stockpile and locked with no DB trace, and
-      // the sync cron would have no row to advance when `EscrowBurned`
-      // fires. Log loudly, skip both on-chain + DB writes, and let
-      // ops manually refund the Stripe charge out-of-band.
-      //
-      // Skip ONLY when the existing row belongs to a different path.
-      // A row with a matching externalId means this is a Stripe
-      // webhook retry for the same session — let it fall through;
-      // the contract's EscrowAlreadyExists check handles idempotency
-      // on the on-chain side.
-      const thisSessionExternalId = externalIdForStripe(session.id);
-      const existing = await getPremiumRowByWallet(wallet);
-      if (existing && existing.externalId !== thisSessionExternalId) {
-        console.warn(
-          '[stripe/webhook] wallet premium via different path — skipping on-chain escrow + DB write',
-          {
-            wallet,
-            existingSource: existing.source,
-            existingExternalId: existing.externalId,
-            thisSessionExternalId,
-            existingUnlockedAt: existing.unlockedAt,
-            stripeSessionId: session.id,
-          },
-        );
-        // Funnel event still fires below (we did receive payment) but
-        // with a distinguishing reason so ops can query the double-pay
-        // rate and refund these out-of-band.
+    // A buyer signed in by email may have a wallet on their account that
+    // isn't connected in this browser. Record the sale against it, so it
+    // holds in every browser and in every game that shares Premium.
+    const profileId = wallet ? null : await getSessionProfile(sessionId);
+    const buyerWallet =
+      wallet ?? (profileId != null ? await getProfileWallet(profileId) : null);
+
+    if (buyerWallet) {
+      // The wallet may already have Premium from another purchase or a
+      // grant. Keep that row, log loudly, and refund this charge by hand.
+      // A matching externalId means Stripe is retrying THIS session, so
+      // let it through; the write below is idempotent.
+      const externalId = externalIdForStripe(session.id);
+      const existing = await getPremiumRowByWallet(buyerWallet);
+      if (existing && existing.externalId !== externalId) {
+        console.warn('[stripe/webhook] wallet already premium, manual refund required', {
+          wallet: buyerWallet,
+          existingSource: existing.source,
+          existingExternalId: existing.externalId,
+          thisSessionExternalId: externalId,
+          existingUnlockedAt: existing.unlockedAt,
+          stripeSessionId: session.id,
+        });
+        // Still counted: we did receive the payment.
         try {
           await recordFunnelEvent(
             { name: 'checkout_completed', method: 'fiat' },
-            { sessionId, wallet, idempotencyKey: event.id },
+            { sessionId, wallet: buyerWallet, idempotencyKey: event.id },
           );
         } catch (err) {
           console.warn('[stripe/webhook] funnel telemetry emit failed', err);
@@ -161,101 +140,34 @@ export async function POST(req: Request): Promise<NextResponse> {
         return NextResponse.json({
           received: true,
           sessionId: session.id,
-          note: 'wallet already premium — no escrow opened, manual refund required',
+          note: 'wallet already premium, manual refund required',
         });
-      }
-
-      // Attempt to open the on-chain escrow. Any failure gets logged
-      // + enqueued, but the DB row still lands so the user sees
-      // premium on their next page load and the admin Transactions
-      // tab shows the pending state.
-      let escrowOpenTx: Hex | null = null;
-      let wordAmount: bigint | null = null;
-      let escrowStatus: 'pending' | null = null;
-      try {
-        wordAmount = await quoteWordForUsd(FIAT_ESCROW_USD);
-        const result = await openEscrowForFiatSession({
-          user: wallet,
-          wordAmount,
-          stripeSessionId: session.id,
-        });
-        escrowOpenTx = result.txHash;
-        escrowStatus = 'pending';
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        // Stripe webhook retries can (and do) replay events. On a
-        // replay the first call's `unlockForUser` already landed
-        // on-chain, so simulateContract reverts with
-        // `EscrowAlreadyExists`. Treat this as proof the escrow IS
-        // open on-chain: set escrowStatus='pending' and fall through
-        // to recordFiatUnlock. The COALESCE upsert preserves any
-        // good tx hash / wordBurned a prior successful recordFiatUnlock
-        // already wrote, while still CREATING the row if a prior
-        // call crashed before its DB write (HIGH sev edge case:
-        // without this, the user paid but has no premium row).
-        // escrowOpenTx stays null — we don't have the original tx
-        // hash; the cron's settle-event scan still advances status
-        // via externalId when EscrowBurned/Refunded fires.
-        if (/EscrowAlreadyExists/i.test(message)) {
-          console.log(
-            '[stripe/webhook] idempotent Stripe replay — escrow already open on-chain',
-            { wallet, stripeSessionId: session.id },
-          );
-          escrowStatus = 'pending';
-        } else {
-          console.error(
-            '[stripe/webhook] on-chain escrow open failed — enqueuing retry',
-            err,
-          );
-          await kv
-            .lpush(
-              ESCROW_RETRY_KEY,
-              JSON.stringify({
-                stripeSessionId: session.id,
-                wallet,
-                externalId: externalIdForStripe(session.id),
-                enqueuedAt: Date.now(),
-                reason: message,
-              }),
-            )
-            .catch((qerr) => {
-              console.error('[stripe/webhook] retry enqueue itself failed', qerr);
-            });
-        }
       }
 
       await recordFiatUnlock({
         stripeSessionId: session.id,
-        wallet,
-        escrowOpenTx,
-        externalId: externalIdForStripe(session.id),
-        wordAmount,
-        escrowStatus,
+        wallet: buyerWallet,
+        externalId,
+        amountCents: session.amount_total,
         email,
       });
     } else {
       // No wallet: two complementary bindings.
-      //   (a) Session KV — immediate premium for the buyer's current
-      //       tab, no DB hit on the premium gate.
-      //   (b) Email-only profile (via recordFiatUnlock) — durable claim
-      //       anchor so a later magic-link sign-in from any device
-      //       lands on an already-premium profile without a migrate
-      //       step. Escrow still deferred to the retry cron / first
-      //       wallet migration; the profile row captures WHO paid.
-      //
-      // The `!wallet && !handle && email` branch inside recordFiatUnlock
-      // handles the profile write; we call it here with only email set
-      // so wallet/handle stay null and the right branch fires.
-      await setSessionPremium(sessionId, session.id);
+      //   (a) Session KV. Immediate Premium for the buyer's browser.
+      //   (b) A profile. Signed-in buyers get it on their account;
+      //       otherwise a new email-only profile is created that they
+      //       can claim later by signing in with that email.
+      await setSessionPremium(sessionId, session.id, session.amount_total);
       try {
         await recordFiatUnlock({
           stripeSessionId: session.id,
           externalId: externalIdForStripe(session.id),
           email,
+          signedInProfileId: profileId,
         });
       } catch (err) {
         console.error(
-          '[stripe/webhook] email-only profile write failed — session KV still grants premium on this device',
+          '[stripe/webhook] profile write failed, session KV still grants premium on this device',
           err,
         );
       }

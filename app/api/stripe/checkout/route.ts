@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { getStripe, STRIPE_PRICE_ID } from '@/lib/stripe';
+import { getStripe } from '@/lib/stripe';
+import { PREMIUM_PRICE_CENTS } from '@/lib/premium';
 import { SITE_URL } from '@/lib/site';
 import { isValidAddress } from '@/lib/address';
 import { getSessionId } from '@/lib/session';
@@ -13,7 +14,7 @@ import { isValidEmail } from '@/lib/email';
 /**
  * POST /api/stripe/checkout
  *
- * Creates a Stripe Checkout Session for Griddle Premium ($6, one-time)
+ * Creates a Stripe Checkout Session for Premium (one-time, priced in lib/premium.ts)
  * and returns either a `clientSecret` (embedded, default) or a hosted
  * `url`. Embedded mode renders the Stripe form inside an iframe on
  * griddle.fun so the user never leaves the app (and the Farcaster mini
@@ -46,9 +47,9 @@ interface CheckoutRequestBody {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
-  if (!STRIPE_PRICE_ID) {
+  if (!process.env.STRIPE_SECRET_KEY) {
     return NextResponse.json(
-      { error: 'STRIPE_PRICE_ID not configured' },
+      { error: 'card checkout is not configured' },
       { status: 503 },
     );
   }
@@ -98,7 +99,18 @@ export async function POST(req: Request): Promise<NextResponse> {
   // somewhere to read it from.
   const sharedParams = {
     mode: 'payment' as const,
-    line_items: [{ price: STRIPE_PRICE_ID, quantity: 1 }],
+    // Priced here rather than by a Price id in the Stripe dashboard, so
+    // the amount charged always matches the amount the app shows.
+    line_items: [
+      {
+        quantity: 1,
+        price_data: {
+          currency: 'usd',
+          unit_amount: PREMIUM_PRICE_CENTS,
+          product_data: { name: 'Griddle Premium' },
+        },
+      },
+    ],
     payment_method_types: ['card', 'link'] as Array<'card' | 'link'>,
     customer_creation: 'always' as const,
     ...(prefillEmail ? { customer_email: prefillEmail } : {}),
