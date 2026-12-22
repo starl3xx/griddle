@@ -82,6 +82,7 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp, reconnecting
   connectorRef.current = connector;
   const currentRef = useRef<Attempt | null>(null);
   const linkedRef = useRef(false);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   // Requests run one at a time, in order. Otherwise a slow link could
   // land after the unlink for the same wallet and leave it bound.
@@ -143,6 +144,7 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp, reconnecting
   // Also runs when the player switches accounts. The server drops the
   // earlier wallet when it sees a different one.
   const handleConnect = useCallback((address: string) => {
+    clearTimeout(reconnectTimerRef.current);
     if (reconnectingRef) reconnectingRef.current = false;
     forget();
     currentRef.current = { address };
@@ -151,12 +153,11 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp, reconnecting
 
   const handleDisconnect = useCallback(() => {
     currentRef.current = null;
+    clearTimeout(reconnectTimerRef.current);
     setError(null);
     if (reconnectingRef?.current) {
       reconnectingRef.current = false;
-      setTimeout(() => {
-        if (currentRef.current === null) void enqueue(unlinkWallet);
-      }, RECONNECT_MS);
+      reconnectTimerRef.current = setTimeout(() => void enqueue(unlinkWallet), RECONNECT_MS);
     } else {
       void enqueue(unlinkWallet);
     }

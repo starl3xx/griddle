@@ -662,9 +662,10 @@ export default function GameClient({
   const [profileLoaded, setProfileLoaded] = useState(false);
   const hasSessionProfile = profile !== null;
 
-  // Only the newest request may update the profile. An older one can
-  // answer late, with the account of a wallet the player has left.
+  // An older request can answer after a newer one, with the account of a
+  // wallet the player has left. Such an answer is ignored.
   const profileRequestRef = useRef(0);
+  const profileShownRef = useRef(0);
 
   /** Fetches /api/profile and updates local state. Returns the snapshot. */
   const refetchProfile = useCallback(async (): Promise<ProfileSnapshot | null> => {
@@ -673,7 +674,10 @@ export default function GameClient({
       const res = await fetch('/api/profile');
       if (!res.ok) { setProfileLoaded(true); return null; }
       const data = (await res.json()) as { profile: ProfileSnapshot | null };
-      if (profileRequestRef.current === request) setProfile(data.profile);
+      if (request > profileShownRef.current) {
+        profileShownRef.current = request;
+        setProfile(data.profile);
+      }
       setProfileLoaded(true);
       return data.profile;
     } catch {
