@@ -1499,7 +1499,11 @@ export default function GameClient({
       {showCryptoFlow && (
         <div
           className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 animate-fade-in"
-          onClick={() => setShowCryptoFlow(false)}
+          onClick={() => {
+            setShowCryptoFlow(false);
+            // They may have paid and not tapped Done.
+            if (sessionWallet) void refreshPremium(sessionWallet);
+          }}
         >
           <div
             className="modal-sheet animate-slide-up"

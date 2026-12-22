@@ -180,7 +180,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   // Transaction hashes are public, so anyone can call this route with
   // someone else's payment. Only the payer may name the account: a
   // stranger's email here would let them sign in as the payer.
+  let identityIgnored = false;
   if ((await getSessionWallet(sessionId)) !== wallet) {
+    identityIgnored = handle !== null || email !== null;
     handle = null;
     email = null;
   }
@@ -260,7 +262,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     console.warn('[premium/verify] funnel telemetry emit failed', err);
   }
 
-  return NextResponse.json({ premium: true, wallet, txHash, emailTaken });
+  return NextResponse.json({ premium: true, wallet, txHash, emailTaken, identityIgnored });
 }
 
 /** An unlock paid through the GriddlePremium contract by an old tab. */

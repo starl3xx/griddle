@@ -181,11 +181,9 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
   // Which wallet the two refs above belong to.
   const paidWalletRef = useRef<string | null>(null);
 
-  // Signals the user that the optional email they typed collided with
-  // an existing profile — premium is still active, but the email
-  // wasn't saved to their profile. Populated by the verify response;
-  // rendered in the success pane.
-  const [emailTakenNotice, setEmailTakenNotice] = useState(false);
+  // Premium is active, but something they typed wasn't saved. The
+  // success pane then waits for a tap, because onUnlocked closes it.
+  const [notSaved, setNotSaved] = useState<'email' | 'identity' | null>(null);
 
   // ────────────────────────────────────────────────────────────────
   // Identity preflight: see if the user already has a handle.
@@ -254,7 +252,7 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       txHash: string,
       draft: IdentityDraft,
     ): Promise<
-      | { kind: 'ok'; wallet: string; emailTaken: boolean }
+      | { kind: 'ok'; wallet: string; notSaved: 'email' | 'identity' | null }
       | { kind: 'handle_taken'; error: string }
       | { kind: 'rejected'; error: string }
       | { kind: 'error'; error: string; notFound?: boolean }
@@ -304,8 +302,14 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
         };
       }
 
-      const body = (await verifyResult.json()) as { wallet: string; emailTaken?: boolean };
-      return { kind: 'ok', wallet: body.wallet, emailTaken: !!body.emailTaken };
+      const body = (await verifyResult.json()) as {
+        wallet: string; emailTaken?: boolean; identityIgnored?: boolean;
+      };
+      return {
+        kind: 'ok',
+        wallet: body.wallet,
+        notSaved: body.identityIgnored ? 'identity' : body.emailTaken ? 'email' : null,
+      };
     },
     [],
   );
@@ -348,11 +352,11 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       }
     }
     if (result.kind === 'ok') {
-      setEmailTakenNotice(result.emailTaken);
       paidTxHashRef.current = null;
       writePending(address, null);
+      setNotSaved(result.notSaved);
       setPhase('done');
-      onUnlocked(result.wallet);
+      if (!result.notSaved) onUnlocked(result.wallet);
       return;
     }
     if (result.kind === 'handle_taken') {
@@ -643,10 +647,21 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
         )}
       </div>
       <p className="text-sm font-medium text-gray-700 dark:text-gray-300 text-center">{statusText}</p>
-      {phase === 'done' && emailTakenNotice && (
-        <p className="text-[11px] font-medium text-gray-500 dark:text-gray-400 text-center max-w-xs">
-          Your email was already on another Griddle account, so we didn’t save it to this profile. You can still claim premium here.
-        </p>
+      {phase === 'done' && notSaved && (
+        <>
+          <p className="text-sm font-medium text-gray-500 dark:text-gray-400 text-center max-w-xs">
+            {notSaved === 'email'
+              ? 'That email belongs to another Griddle account, so we didn’t save it here.'
+              : 'We couldn’t save your username. You can set it in Settings.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => address && onUnlocked(address)}
+            className="btn-primary"
+          >
+            Done
+          </button>
+        </>
       )}
       {phase === 'error' && paidUnconfirmed && identityDraft && (
         <button
