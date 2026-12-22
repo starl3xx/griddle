@@ -19,8 +19,14 @@ export interface CardBuyer {
  * Work out who a paid card checkout belongs to. The webhook and the
  * hourly Stripe check both ask here, so a sale the webhook missed is
  * repaired for the same person the webhook would have picked.
+ *
+ * `justPaid` also accepts whoever is signed in on the paying browser
+ * now. That holds seconds after a payment, but not days later.
  */
-export async function findCardBuyer(session: Stripe.Checkout.Session): Promise<CardBuyer> {
+export async function findCardBuyer(
+  session: Stripe.Checkout.Session,
+  { justPaid }: { justPaid: boolean },
+): Promise<CardBuyer> {
   const metadata = session.metadata ?? {};
   const connected = isValidAddress(metadata.wallet) ? metadata.wallet.toLowerCase() : null;
 
@@ -37,7 +43,7 @@ export async function findCardBuyer(session: Stripe.Checkout.Session): Promise<C
   }
   // They signed in after opening checkout, or that account has since
   // been merged into another. Ask the browser session instead.
-  if (!profile && !connected && isValidSessionId(metadata.sessionId)) {
+  if (justPaid && !profile && !connected && isValidSessionId(metadata.sessionId)) {
     const id = await getSessionProfile(metadata.sessionId);
     profile = id ? await getProfilePurchase({ id }) : null;
   }

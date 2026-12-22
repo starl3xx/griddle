@@ -341,7 +341,7 @@ export async function reconcileStripeSessions(options?: {
 
     let buyer: CardBuyer;
     try {
-      buyer = await findCardBuyer(session);
+      buyer = await findCardBuyer(session, { justPaid: false });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       gaps.push({ ...base, outcome: 'heal_failed', detail: message });

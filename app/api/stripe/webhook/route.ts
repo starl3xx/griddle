@@ -103,7 +103,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     // A buyer signed in by email may have a wallet on their account that
     // isn't connected in this browser. Record the sale against it, so it
     // holds in every browser and in every game that shares Premium.
-    const { wallet, profileId, alreadyPremium } = await findCardBuyer(session);
+    const { wallet, profileId, alreadyPremium } = await findCardBuyer(session, { justPaid: true });
     buyerWallet = wallet;
 
     if (alreadyPremium) {

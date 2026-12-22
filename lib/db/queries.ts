@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { db } from './client';
 import {
   puzzles,
@@ -2087,13 +2087,31 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
           stripeSessionId: input.stripeSessionId,
           updatedAt: new Date(),
         })
-        .where(eq(profiles.id, input.signedInProfileId))
+        .where(
+          and(
+            eq(profiles.id, input.signedInProfileId),
+            // Never replace a different purchase that landed first.
+            or(
+              isNull(profiles.premiumSource),
+              eq(profiles.stripeSessionId, input.stripeSessionId),
+            ),
+          ),
+        )
         .returning({ wallet: profiles.wallet });
       if (attached.length > 0) {
         // They linked a wallet after the caller looked them up. Record
         // the sale on it too, as if it had been there all along.
         const linked = attached[0].wallet;
         if (linked) await recordFiatUnlock({ ...input, wallet: linked, signedInProfileId: null });
+        return;
+      }
+      if (await getProfilePurchase({ id: input.signedInProfileId })) {
+        // Left unrecorded on purpose: the hourly Stripe check reports it
+        // until someone refunds it.
+        console.warn('[recordFiatUnlock] account already premium, manual refund required', {
+          profileId: input.signedInProfileId,
+          stripeSessionId: input.stripeSessionId,
+        });
         return;
       }
     }

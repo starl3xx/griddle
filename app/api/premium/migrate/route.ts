@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSessionId } from '@/lib/session';
 import { getSessionWallet } from '@/lib/wallet-session';
 import { claimAndClearSessionPremium, setSessionPremium } from '@/lib/session-premium';
+import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
 import { recordFiatUnlock } from '@/lib/db/queries';
 import { isValidAddress } from '@/lib/address';
 import { checkRateLimit, rateLimitResponseInit } from '@/lib/rate-limit';
@@ -72,6 +73,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     await recordFiatUnlock({
       stripeSessionId: sessionPremium.stripeSessionId,
       wallet: wallet.toLowerCase(),
+      externalId: externalIdForStripe(sessionPremium.stripeSessionId),
       amountCents: sessionPremium.amountCents,
     });
   } catch (err) {
