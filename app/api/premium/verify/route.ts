@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
-import { createPublicClient, http, parseEventLogs, type Address, type Log } from 'viem';
+import {
+  createPublicClient,
+  http,
+  parseEventLogs,
+  TransactionReceiptNotFoundError,
+  type Address,
+  type Log,
+} from 'viem';
 import { base } from 'viem/chains';
 import { griddlePremiumAbi } from '@/lib/contracts/griddlePremiumAbi';
 import {
@@ -83,8 +90,9 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'invalid json body' }, { status: 400 });
   }
 
-  const txHash = body.txHash;
-  if (typeof txHash !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+  // Lowercased so the same payment always matches its recorded sale.
+  const txHash = typeof body.txHash === 'string' ? body.txHash.toLowerCase() : '';
+  if (!/^0x[a-f0-9]{64}$/.test(txHash)) {
     return NextResponse.json({ error: 'txHash must be 0x + 64 hex' }, { status: 400 });
   }
 
@@ -130,7 +138,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   let receipt: Awaited<ReturnType<typeof publicClient.getTransactionReceipt>>;
   try {
     receipt = await publicClient.getTransactionReceipt({ hash: txHash as `0x${string}` });
-  } catch {
+  } catch (err) {
+    // 404 only when Base says it has no such transaction. The client
+    // takes a lasting 404 as a lost payment and offers to start over.
+    if (!(err instanceof TransactionReceiptNotFoundError)) {
+      console.error('[premium/verify] could not read Base', err);
+      return NextResponse.json({ error: 'could not reach Base; please retry' }, { status: 503 });
+    }
     return NextResponse.json(
       { error: 'transaction not yet indexed; retry shortly' },
       { status: 404 },

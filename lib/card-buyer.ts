@@ -9,7 +9,7 @@ import { getSessionProfile } from '@/lib/session-profile';
 export interface CardBuyer {
   /** Connected at checkout, or saved on the account they were signed in to. */
   wallet: Address | null;
-  /** That account, when no wallet was connected. */
+  /** The account of that wallet, or the one they were signed in to. */
   profileId: number | null;
   /** Set when they already had Premium from something else: refund by hand. */
   alreadyPremium: string | null;
@@ -22,41 +22,34 @@ export interface CardBuyer {
  */
 export async function findCardBuyer(session: Stripe.Checkout.Session): Promise<CardBuyer> {
   const metadata = session.metadata ?? {};
-  let wallet = isValidAddress(metadata.wallet) ? (metadata.wallet.toLowerCase() as Address) : null;
-  let profileId: number | null = null;
+  const connected = isValidAddress(metadata.wallet) ? metadata.wallet.toLowerCase() : null;
 
-  if (!wallet) {
-    let id: number | null = Number(metadata.profileId) || null;
-    let profile = id ? await getProfilePurchase(id) : null;
-    // They signed in after opening checkout, or that account has since
-    // been merged into another. Ask the browser session instead.
-    if (!profile && isValidSessionId(metadata.sessionId)) {
-      id = await getSessionProfile(metadata.sessionId);
-      profile = id ? await getProfilePurchase(id) : null;
-    }
-    if (profile) {
-      profileId = id;
-      wallet = profile.wallet as Address | null;
-      // This same sale, retried.
-      if (profile.stripeSessionId === session.id) {
-        return { wallet, profileId, alreadyPremium: null };
-      }
-      if (!wallet && profile.premiumSource) {
-        return { wallet, profileId, alreadyPremium: `account already premium via ${profile.premiumSource}` };
-      }
-    }
+  let profile = connected ? await getProfilePurchase(connected) : null;
+  if (!profile && Number(metadata.profileId)) {
+    profile = await getProfilePurchase(Number(metadata.profileId));
+  }
+  // They signed in after opening checkout, or that account has since
+  // been merged into another. Ask the browser session instead.
+  if (!profile && !connected && isValidSessionId(metadata.sessionId)) {
+    const id = await getSessionProfile(metadata.sessionId);
+    profile = id ? await getProfilePurchase(id) : null;
   }
 
-  if (wallet) {
-    // A matching externalId is this same sale, retried.
-    const row = await getPremiumRowByWallet(wallet);
-    if (row && row.externalId !== externalIdForStripe(session.id)) {
-      return {
-        wallet,
-        profileId,
-        alreadyPremium: `wallet already premium via ${row.source} (externalId ${row.externalId ?? 'null'})`,
-      };
-    }
+  const wallet = (connected ?? profile?.wallet ?? null) as Address | null;
+  const buyer = { wallet, profileId: profile?.id ?? null, alreadyPremium: null };
+
+  // This same sale, retried.
+  if (profile?.stripeSessionId === session.id) return buyer;
+  const row = wallet ? await getPremiumRowByWallet(wallet) : null;
+  if (row?.externalId === externalIdForStripe(session.id)) return buyer;
+
+  // Premium can sit on the wallet or on the account (see isPremium).
+  if (row) {
+    const detail = `wallet already premium via ${row.source} (externalId ${row.externalId ?? 'null'})`;
+    return { ...buyer, alreadyPremium: detail };
   }
-  return { wallet, profileId, alreadyPremium: null };
+  if (profile?.premiumSource) {
+    return { ...buyer, alreadyPremium: `account already premium via ${profile.premiumSource}` };
+  }
+  return buyer;
 }

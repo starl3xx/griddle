@@ -887,20 +887,26 @@ export async function getProfileByWallet(wallet: string): Promise<ProfileRow | n
   return raw == null ? null : toProfileRow(raw);
 }
 
-/** What a card sale needs to know about the buyer's account. */
-export async function getProfilePurchase(profileId: number): Promise<{
+/** What a card sale needs to know about an account, by id or wallet. */
+export async function getProfilePurchase(account: number | string): Promise<{
+  id: number;
   wallet: string | null;
   premiumSource: string | null;
   stripeSessionId: string | null;
 } | null> {
   const [row] = await db
     .select({
+      id: profiles.id,
       wallet: profiles.wallet,
       premiumSource: profiles.premiumSource,
       stripeSessionId: profiles.stripeSessionId,
     })
     .from(profiles)
-    .where(eq(profiles.id, profileId))
+    .where(
+      typeof account === 'number'
+        ? eq(profiles.id, account)
+        : eq(profiles.wallet, account.toLowerCase()),
+    )
     .limit(1);
   return row ? { ...row, wallet: row.wallet?.toLowerCase() ?? null } : null;
 }
@@ -1888,7 +1894,7 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
         stripeSessionId: null,
         usdcAmount: usdcDecimal,
         // Re-checking an older on-chain burn must not erase its record.
-        wordBurned: sql`CASE WHEN ${premiumUsers.txHash} = excluded.tx_hash THEN ${premiumUsers.wordBurned} END`,
+        wordBurned: sql`CASE WHEN lower(${premiumUsers.txHash}) = lower(excluded.tx_hash) THEN ${premiumUsers.wordBurned} END`,
         escrowStatus: null,
         escrowOpenTx: null,
         escrowBurnTx: null,
@@ -1898,7 +1904,7 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
         // attempt that later got overwritten by a crypto re-unlock).
         email: sql`COALESCE(excluded.email, ${premiumUsers.email})`,
         // Checking the same payment again keeps its original sale date.
-        unlockedAt: sql`CASE WHEN ${premiumUsers.txHash} = excluded.tx_hash THEN ${premiumUsers.unlockedAt} ELSE excluded.unlocked_at END`,
+        unlockedAt: sql`CASE WHEN lower(${premiumUsers.txHash}) = lower(excluded.tx_hash) THEN ${premiumUsers.unlockedAt} ELSE excluded.unlocked_at END`,
       },
     });
 

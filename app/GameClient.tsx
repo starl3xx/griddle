@@ -1145,6 +1145,12 @@ export default function GameClient({
     }
   }, [sessionWallet, refreshPremium]);
 
+  // They may have paid already: Premium is recorded before the username.
+  const closeCryptoFlow = useCallback(() => {
+    setShowCryptoFlow(false);
+    if (sessionWallet) void refreshPremium(sessionWallet);
+  }, [sessionWallet, refreshPremium]);
+
   const handleCryptoUnlocked = useCallback(
     (wallet: string) => {
       setShowCryptoFlow(false);
@@ -1508,11 +1514,7 @@ export default function GameClient({
       {showCryptoFlow && (
         <div
           className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 animate-fade-in"
-          onClick={() => {
-            setShowCryptoFlow(false);
-            // They may have paid and not tapped Done.
-            if (sessionWallet) void refreshPremium(sessionWallet);
-          }}
+          onClick={closeCryptoFlow}
         >
           <div
             className="modal-sheet animate-slide-up"
@@ -1520,7 +1522,7 @@ export default function GameClient({
           >
             <LazyPremiumCryptoFlow
               onUnlocked={handleCryptoUnlocked}
-              onCancel={() => setShowCryptoFlow(false)}
+              onCancel={closeCryptoFlow}
             />
           </div>
         </div>

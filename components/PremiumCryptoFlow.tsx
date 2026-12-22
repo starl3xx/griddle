@@ -71,8 +71,13 @@ function writePending(wallet: string, txHash: string | null, sentAt = Date.now()
  * meanwhile, nothing told us. Looks at the five hours from just before
  * it was sent. Base's own public node was rate-limiting log searches when
  * tested, so this one lookup goes to another public node.
+ * `undefined` means the search itself failed, so it says nothing about
+ * the payment.
  */
-async function findSentPayment(wallet: Address, sentAt: number): Promise<string | null> {
+async function findSentPayment(
+  wallet: Address,
+  sentAt: number,
+): Promise<string | null | undefined> {
   try {
     const client = createPublicClient({
       chain: base,
@@ -92,7 +97,7 @@ async function findSentPayment(wallet: Address, sentAt: number): Promise<string 
     });
     return logs.find((l) => l.args.value === PREMIUM_PRICE_USDC)?.transactionHash ?? null;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -135,7 +140,8 @@ interface IdentityDraft {
 export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowProps) {
   const { address, isConnected, chainId } = useAccount();
   const { disconnect } = useDisconnect();
-  const publicClient = usePublicClient();
+  // Pinned to Base: the wallet may start on another network.
+  const publicClient = usePublicClient({ chainId: base.id });
   const { switchChainAsync } = useSwitchChain();
   const { writeContractAsync } = useWriteContract();
 
@@ -343,8 +349,10 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       () => ({ kind: 'error' as const, error: 'network error', notFound: false }),
     );
     let result = await verify(txHash);
+    let searchFailed = false;
     if (result.kind === 'error' && result.notFound) {
       const found = await findSentPayment(address, sentAtRef.current);
+      searchFailed = found === undefined;
       if (found && found !== txHash) {
         paidTxHashRef.current = found;
         writePending(address, found, sentAtRef.current);
@@ -369,7 +377,7 @@ export function PremiumCryptoFlow({ onUnlocked, onCancel }: PremiumCryptoFlowPro
       writePending(address, null);
       setErrorMessage('That payment didn’t go through. Close this window to try again.');
     } else {
-      const lost = result.notFound === true && Date.now() - sentAtRef.current > LOST_AFTER_MS;
+      const lost = result.notFound === true && !searchFailed && Date.now() - sentAtRef.current > LOST_AFTER_MS;
       setPaidUnconfirmed(true);
       setLooksLost(lost);
       setErrorMessage(
