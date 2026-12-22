@@ -887,28 +887,41 @@ export async function getProfileByWallet(wallet: string): Promise<ProfileRow | n
   return raw == null ? null : toProfileRow(raw);
 }
 
-/** What a card sale needs to know about an account, by id or wallet. */
-export async function getProfilePurchase(account: number | string): Promise<{
+/**
+ * What a card sale needs to know about an account. Raw SQL, see
+ * "Drizzle wallet-eq drift" in README Code Style.
+ */
+export async function getProfilePurchase(
+  by: { id: number } | { wallet: string } | { stripeSessionId: string },
+): Promise<{
   id: number;
   wallet: string | null;
   premiumSource: string | null;
   stripeSessionId: string | null;
 } | null> {
-  const [row] = await db
-    .select({
-      id: profiles.id,
-      wallet: profiles.wallet,
-      premiumSource: profiles.premiumSource,
-      stripeSessionId: profiles.stripeSessionId,
-    })
-    .from(profiles)
-    .where(
-      typeof account === 'number'
-        ? eq(profiles.id, account)
-        : eq(profiles.wallet, account.toLowerCase()),
-    )
-    .limit(1);
-  return row ? { ...row, wallet: row.wallet?.toLowerCase() ?? null } : null;
+  const match =
+    'id' in by
+      ? sql`id = ${by.id}::int`
+      : 'wallet' in by
+        ? sql`wallet = ${by.wallet.toLowerCase()}::text`
+        : sql`stripe_session_id = ${by.stripeSessionId}::text`;
+  const result = await db.execute<{
+    id: number;
+    wallet: string | null;
+    premiumSource: string | null;
+    stripeSessionId: string | null;
+  }>(sql`
+    SELECT
+      id,
+      lower(wallet)      AS wallet,
+      premium_source     AS "premiumSource",
+      stripe_session_id  AS "stripeSessionId"
+    FROM profiles
+    WHERE ${match}
+    LIMIT 1
+  `);
+  const rows = Array.isArray(result) ? result : (result.rows ?? []);
+  return rows[0] ?? null;
 }
 
 /**
@@ -1835,18 +1848,27 @@ export async function getPremiumRowByWallet(wallet: string): Promise<{
   externalId: string | null;
   escrowStatus: string | null;
 } | null> {
-  const rows = await db
-    .select({
-      wallet: premiumUsers.wallet,
-      source: premiumUsers.source,
-      unlockedAt: premiumUsers.unlockedAt,
-      externalId: premiumUsers.externalId,
-      escrowStatus: premiumUsers.escrowStatus,
-    })
-    .from(premiumUsers)
-    .where(eq(premiumUsers.wallet, wallet.toLowerCase()))
-    .limit(1);
-  return rows[0] ?? null;
+  // Raw SQL, see "Drizzle wallet-eq drift" in README Code Style.
+  const result = await db.execute<{
+    wallet: string;
+    source: string;
+    unlockedAt: Date | string;
+    externalId: string | null;
+    escrowStatus: string | null;
+  }>(sql`
+    SELECT
+      wallet,
+      source,
+      unlocked_at    AS "unlockedAt",
+      external_id    AS "externalId",
+      escrow_status  AS "escrowStatus"
+    FROM premium_users
+    WHERE wallet = ${wallet.toLowerCase()}::text
+    LIMIT 1
+  `);
+  const rows = Array.isArray(result) ? result : (result.rows ?? []);
+  const row = rows[0];
+  return row ? { ...row, unlockedAt: new Date(row.unlockedAt) } : null;
 }
 
 export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promise<void> {

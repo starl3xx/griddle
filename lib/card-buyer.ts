@@ -24,23 +24,29 @@ export async function findCardBuyer(session: Stripe.Checkout.Session): Promise<C
   const metadata = session.metadata ?? {};
   const connected = isValidAddress(metadata.wallet) ? metadata.wallet.toLowerCase() : null;
 
-  let profile = connected ? await getProfilePurchase(connected) : null;
+  // This same sale, retried: it stays with the account that has it.
+  const recorded = await getProfilePurchase({ stripeSessionId: session.id });
+  if (recorded) {
+    const wallet = (connected ?? recorded.wallet) as Address | null;
+    return { wallet, profileId: recorded.id, alreadyPremium: null };
+  }
+
+  let profile = connected ? await getProfilePurchase({ wallet: connected }) : null;
   if (!profile && Number(metadata.profileId)) {
-    profile = await getProfilePurchase(Number(metadata.profileId));
+    profile = await getProfilePurchase({ id: Number(metadata.profileId) });
   }
   // They signed in after opening checkout, or that account has since
   // been merged into another. Ask the browser session instead.
   if (!profile && !connected && isValidSessionId(metadata.sessionId)) {
     const id = await getSessionProfile(metadata.sessionId);
-    profile = id ? await getProfilePurchase(id) : null;
+    profile = id ? await getProfilePurchase({ id }) : null;
   }
 
   const wallet = (connected ?? profile?.wallet ?? null) as Address | null;
   const buyer = { wallet, profileId: profile?.id ?? null, alreadyPremium: null };
 
-  // This same sale, retried.
-  if (profile?.stripeSessionId === session.id) return buyer;
   const row = wallet ? await getPremiumRowByWallet(wallet) : null;
+  // Also this same sale, retried.
   if (row?.externalId === externalIdForStripe(session.id)) return buyer;
 
   // Premium can sit on the wallet or on the account (see isPremium).
