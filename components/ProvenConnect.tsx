@@ -13,7 +13,8 @@ interface ProvenConnectProps {
   inMiniApp: boolean;
   /**
    * Set to true just before the app itself drops a connection in order
-   * to reconnect. The player didn't leave, so the server keeps the link.
+   * to reconnect. The player didn't leave, so the server keeps the link
+   * unless no wallet comes back.
    */
   reconnectingRef?: MutableRefObject<boolean>;
 }
@@ -49,6 +50,9 @@ async function linkWallet(body: {
 async function unlinkWallet(): Promise<void> {
   await fetch('/api/wallet/link', { method: 'DELETE' }).catch(() => {});
 }
+
+/** How long an automatic reconnect may take before we treat it as gone. */
+const RECONNECT_MS = 10_000;
 
 /** One connection of one wallet. Answers for an earlier one are stale. */
 interface Attempt {
@@ -148,7 +152,14 @@ export function ProvenConnect({ onConnect, onDisconnect, inMiniApp, reconnecting
   const handleDisconnect = useCallback(() => {
     currentRef.current = null;
     setError(null);
-    if (!reconnectingRef?.current) void enqueue(unlinkWallet);
+    if (reconnectingRef?.current) {
+      reconnectingRef.current = false;
+      setTimeout(() => {
+        if (currentRef.current === null) void enqueue(unlinkWallet);
+      }, RECONNECT_MS);
+    } else {
+      void enqueue(unlinkWallet);
+    }
     forget();
   }, [enqueue, forget, reconnectingRef]);
 
