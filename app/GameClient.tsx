@@ -23,7 +23,7 @@ import { SettingsButton } from '@/components/SettingsButton';
 import { pickAvatarSeed } from '@/lib/default-avatar';
 import { NextPuzzleCountdown } from '@/components/NextPuzzleCountdown';
 import { useGriddle, type CellState, type SolveVerdict } from '@/lib/useGriddle';
-import { useFarcaster, openExternalUrl } from '@/lib/farcaster';
+import { getFarcasterToken, useFarcaster, openExternalUrl } from '@/lib/farcaster';
 import { trackEvent } from '@/lib/funnel/client';
 import type { SolvePayload } from '@/lib/telemetry';
 
@@ -767,23 +767,10 @@ export default function GameClient({
   const handleWalletConnect = useCallback(
     async (address: string) => {
       const normalized = address.toLowerCase();
-      // Link wallet in KV BEFORE setting sessionWallet in state. useDarkMode
-      // fires an effect when sessionWallet changes and immediately calls
-      // GET /api/settings (which reads the wallet via getSessionWallet from KV).
-      // If setSessionWallet fires before the link POST completes, the KV entry
-      // doesn't exist yet and the settings fetch returns wallet:null, silently
-      // skipping the dark-mode DB sync.
-      try {
-        await fetch('/api/wallet/link', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ wallet: address }),
-        });
-      } catch {
-        // link is best-effort — proceed even on failure so UI updates
-      }
-      // Emit profile_identified after the link POST so the server-side
-      // session → wallet binding exists when the event row is written.
+      // ProvenConnect only calls this once the server has bound the
+      // wallet to the session, so everything below can rely on that
+      // binding: the event row, and useDarkMode's settings fetch, which
+      // fires as soon as sessionWallet changes.
       trackEvent({ name: 'profile_identified', method: 'wallet_connected' });
 
       // Farcaster miniapp: upsert a rich profile using FID + username + pfp.
@@ -816,6 +803,7 @@ export default function GameClient({
               displayName: displayNameRef.current ?? null,
               avatarUrl: sentPfpUrl,
               wallet: normalized,
+              farcasterToken: await getFarcasterToken(),
             }),
           });
           // Refetch the profile so SettingsModal + the gear avatar
@@ -831,7 +819,7 @@ export default function GameClient({
           }
         } catch {/* best-effort — non-fatal */}
       } else {
-        // Non-Farcaster wallet connect: the /api/wallet/link call above
+        // Non-Farcaster wallet connect: linking the wallet
         // may have merged an existing session-profile into the wallet
         // row (or patched the wallet onto it). Refetch to pick up the
         // merged state.
@@ -925,18 +913,20 @@ export default function GameClient({
     const targetPfpUrl = pfpUrl;
     const targetPremium = premium;
     const controller = new AbortController();
-    fetch('/api/profile/farcaster', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        fid,
-        username,
-        displayName,
-        avatarUrl: targetPfpUrl,
-        wallet: sessionWallet,
-      }),
-      signal: controller.signal,
-    })
+    getFarcasterToken()
+      .then((farcasterToken) => fetch('/api/profile/farcaster', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          fid,
+          username,
+          displayName,
+          avatarUrl: targetPfpUrl,
+          wallet: sessionWallet,
+          farcasterToken,
+        }),
+        signal: controller.signal,
+      }))
       .then((r) => {
         if (!r.ok) return;
         lastSyncedPfpUrlRef.current = targetPfpUrl;

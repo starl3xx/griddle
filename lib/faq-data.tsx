@@ -60,7 +60,8 @@ export const FAQ_ITEMS: FaqItem[] = [
         No. You can play and track solves without a wallet. Connecting a wallet links your
         history across devices and enables the crypto ($WORD) payment path. Fiat (Stripe)
         checkout works without a wallet — your Premium is bound to your browser session and
-        migrates to a wallet if you connect one later.
+        migrates to a wallet if you connect one later. When you connect a wallet, you
+        sign a short message to prove it’s yours. That’s free and can’t move your funds.
       </>
     ),
   },

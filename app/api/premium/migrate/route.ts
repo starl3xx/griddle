@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSessionId } from '@/lib/session';
+import { getSessionWallet } from '@/lib/wallet-session';
 import { claimAndClearSessionPremium, setSessionPremium } from '@/lib/session-premium';
 import { recordFiatUnlock } from '@/lib/db/queries';
 import { isValidAddress } from '@/lib/address';
@@ -41,6 +42,9 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   const sessionId = await getSessionId();
+  if ((await getSessionWallet(sessionId)) !== wallet.toLowerCase()) {
+    return NextResponse.json({ error: 'connect this wallet first' }, { status: 403 });
+  }
 
   // A legitimate migration runs exactly once per session (the GETDEL
   // claim is already atomic). Anything past 5/min is either a client

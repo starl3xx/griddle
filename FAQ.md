@@ -53,6 +53,8 @@ For any 9-letter word with 9 unique letters, there are exactly **12,072** valid 
 
 Connecting a wallet unlocks optional extras: streak tracking, personal archive, $WORD rewards for streak milestones, and Premium features. But the core game is free and always will be.
 
+When you connect a wallet, you sign a short message. That proves the wallet is yours. It’s free, and it can’t move your funds.
+
 ---
 
 ## Do I need a wallet to buy Premium?

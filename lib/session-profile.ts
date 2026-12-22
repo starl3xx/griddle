@@ -1,4 +1,8 @@
+import { eq } from 'drizzle-orm';
+import { db } from './db/client';
+import { profiles } from './db/schema';
 import { kv } from './kv';
+import { getSessionWallet } from './wallet-session';
 
 /**
  * Server-side session → profile id binding in Upstash.
@@ -13,16 +17,46 @@ import { kv } from './kv';
  * lose the binding and must re-authenticate (magic link again).
  */
 
-const KEY = (sessionId: string) => `griddle:session-profile:${sessionId}`;
+const KEY = (sessionId: string) => `griddle:session-account:${sessionId}`;
+// Written before linking a wallet required proof. See keepOldBinding.
+const OLD_KEY = (sessionId: string) => `griddle:session-profile:${sessionId}`;
 const ONE_YEAR = 60 * 60 * 24 * 365;
 
 export async function getSessionProfile(sessionId: string): Promise<number | null> {
   try {
-    return await kv.get<number>(KEY(sessionId));
+    const [current, old] = await kv.mget<[number | null, number | null]>(
+      KEY(sessionId),
+      OLD_KEY(sessionId),
+    );
+    if (current != null || old == null) return current;
+    return await keepOldBinding(sessionId, old);
   } catch (err) {
     console.warn(`[session-profile] get failed for ${sessionId}:`, err);
     return null;
   }
+}
+
+/**
+ * Decide once whether a binding from before wallet proof still counts.
+ *
+ * Connecting a wallet used to bind its profile without proof, and the
+ * old key doesn't say how it was written. So a profile that has a wallet
+ * is kept only if this session has now proven that wallet; otherwise the
+ * player signs in again, by wallet or email. A profile without a wallet
+ * can't have come from that path and carries over untouched.
+ */
+async function keepOldBinding(sessionId: string, profileId: number): Promise<number | null> {
+  const [row] = await db
+    .select({ wallet: profiles.wallet })
+    .from(profiles)
+    .where(eq(profiles.id, profileId))
+    .limit(1);
+  const keep =
+    row !== undefined &&
+    (row.wallet === null || row.wallet.toLowerCase() === (await getSessionWallet(sessionId)));
+  if (keep) await setSessionProfileOrThrow(sessionId, profileId);
+  await kv.del(OLD_KEY(sessionId));
+  return keep ? profileId : null;
 }
 
 /**
