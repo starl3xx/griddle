@@ -150,6 +150,7 @@ export async function POST(req: Request): Promise<NextResponse> {
         await recordFiatUnlock({
           stripeSessionId: session.id,
           externalId: externalIdForStripe(session.id),
+          amountCents: session.amount_total,
           email,
           signedInProfileId: profileId,
         });

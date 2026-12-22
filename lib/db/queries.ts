@@ -2056,8 +2056,7 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
   if (!wallet && !handle && emailValue) {
     // Signed-in buyer: attach the purchase to the account they were
     // using. This is the buyer's own session, not the unverified email,
-    // so the warning above does not apply. A profile that has a wallet
-    // takes the wallet path instead (see lib/card-buyer.ts).
+    // so the warning above does not apply.
     if (input.signedInProfileId != null) {
       const attached = await db
         .update(profiles)
@@ -2066,9 +2065,15 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
           stripeSessionId: input.stripeSessionId,
           updatedAt: new Date(),
         })
-        .where(and(eq(profiles.id, input.signedInProfileId), isNull(profiles.wallet)))
-        .returning({ id: profiles.id });
-      if (attached.length > 0) return;
+        .where(eq(profiles.id, input.signedInProfileId))
+        .returning({ wallet: profiles.wallet });
+      if (attached.length > 0) {
+        // They linked a wallet after the caller looked them up. Record
+        // the sale on it too, as if it had been there all along.
+        const linked = attached[0].wallet;
+        if (linked) await recordFiatUnlock({ ...input, wallet: linked, signedInProfileId: null });
+        return;
+      }
     }
     try {
       const inserted = await db
