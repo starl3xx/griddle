@@ -21,6 +21,8 @@ const ONE_YEAR = 60 * 60 * 24 * 365;
 
 export interface SessionPremiumValue {
   stripeSessionId: string;
+  /** What Stripe charged. Absent on sales before M6-one-premium. */
+  amountCents?: number | null;
 }
 
 export async function getSessionPremium(
@@ -66,10 +68,11 @@ export async function claimAndClearSessionPremium(
 export async function setSessionPremium(
   sessionId: string,
   stripeSessionId: string,
+  amountCents?: number | null,
 ): Promise<void> {
   await kv.set<SessionPremiumValue>(
     KEY(sessionId),
-    { stripeSessionId },
+    { stripeSessionId, amountCents },
     { ex: ONE_YEAR },
   );
 }

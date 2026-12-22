@@ -13,21 +13,15 @@ import { griddlePremiumAbi } from './griddlePremiumAbi';
 import { getGriddlePremiumAddress } from './addresses';
 
 /**
- * Upstash KV list key for failed fiat escrow opens. The Stripe webhook
- * LPUSHes on failure, the hourly sync cron RPOPs + retries. Exported
- * from a single source of truth so both producers and consumers can't
- * silently split on a rename.
+ * Upstash KV list key for failed fiat escrow opens. Nothing adds to it
+ * since M6-one-premium; the hourly sync cron drains what older sales left.
  */
 export const ESCROW_RETRY_KEY = 'griddle:escrow-retries';
 
 /**
- * USD value of $WORD escrowed on the fiat path. Stripe charges $6,
- * but only $5 worth of $WORD is pulled from the stockpile and
- * eventually burned — matching the crypto path's UNLOCK_USD so the
- * deflationary signal is identical across payment methods. The $1
- * Stripe-vs-escrow delta covers processing fees (~$0.45) and a
- * treasury margin that replenishes the stockpile. Burning $6 worth
- * here instead would net-drain the stockpile by ~$0.45 per sale.
+ * USD value of $WORD escrowed for each card sale made before
+ * M6-one-premium (charged $6). Only used to finish opening an escrow
+ * that failed at the time. Not the current price: see lib/premium.ts.
  */
 export const FIAT_ESCROW_USD = 5;
 

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { getStripe, STRIPE_PRICE_ID } from '@/lib/stripe';
+import { getStripe } from '@/lib/stripe';
+import { PREMIUM_PRICE_CENTS } from '@/lib/premium';
 import { SITE_URL } from '@/lib/site';
 import { getSessionId } from '@/lib/session';
 import { getSessionProfile } from '@/lib/session-profile';
@@ -12,7 +13,7 @@ import { isValidEmail } from '@/lib/email';
 /**
  * POST /api/stripe/checkout
  *
- * Creates a Stripe Checkout Session for Griddle Premium ($6, one-time)
+ * Creates a Stripe Checkout Session for Premium (one-time, priced in lib/premium.ts)
  * and returns either a `clientSecret` (embedded, default) or a hosted
  * `url`. Embedded mode renders the Stripe form inside an iframe on
  * griddle.fun so the user never leaves the app (and the Farcaster mini
@@ -44,9 +45,9 @@ interface CheckoutRequestBody {
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
-  if (!STRIPE_PRICE_ID) {
+  if (!process.env.STRIPE_SECRET_KEY) {
     return NextResponse.json(
-      { error: 'STRIPE_PRICE_ID not configured' },
+      { error: 'card checkout is not configured' },
       { status: 503 },
     );
   }
@@ -64,14 +65,17 @@ export async function POST(req: Request): Promise<NextResponse> {
   // The webhook files the sale, and the buyer's email, under this
   // wallet. So it has to be one the session has proven, never one the
   // request names.
-  const wallet = await getSessionWallet(sessionId);
+  const [wallet, profileId] = await Promise.all([
+    getSessionWallet(sessionId),
+    getSessionProfile(sessionId),
+  ]);
 
   // Prefill email when the user is already signed in. Resolve by
   // session→profile binding first (magic-link / email-auth users),
   // then fall back to the wallet→profile lookup. If nothing binds,
   // leave customer_email unset and Stripe will still require the user
   // to enter it on the checkout page.
-  const prefillEmail = await resolvePrefillEmail(sessionId, wallet);
+  const prefillEmail = await resolvePrefillEmail(profileId, wallet);
 
   // Both modes share everything but ui_mode + completion routing.
   // Session metadata is the identity layer for the webhook; it must
@@ -97,13 +101,26 @@ export async function POST(req: Request): Promise<NextResponse> {
   // somewhere to read it from.
   const sharedParams = {
     mode: 'payment' as const,
-    line_items: [{ price: STRIPE_PRICE_ID, quantity: 1 }],
+    // Priced here rather than by a Price id in the Stripe dashboard, so
+    // the amount charged always matches the amount the app shows.
+    line_items: [
+      {
+        quantity: 1,
+        price_data: {
+          currency: 'usd',
+          unit_amount: PREMIUM_PRICE_CENTS,
+          product_data: { name: 'Griddle Premium' },
+        },
+      },
+    ],
     payment_method_types: ['card', 'link'] as Array<'card' | 'link'>,
     customer_creation: 'always' as const,
     ...(prefillEmail ? { customer_email: prefillEmail } : {}),
     metadata: {
       sessionId,
       wallet: wallet ?? '',
+      // The account they are signed in to, for a buyer with no wallet.
+      profileId: profileId !== null ? String(profileId) : '',
     },
   };
 
@@ -175,11 +192,10 @@ export async function POST(req: Request): Promise<NextResponse> {
  * not a correctness bug (email still gets collected on the Stripe page).
  */
 async function resolvePrefillEmail(
-  sessionId: string,
+  profileId: number | null,
   wallet: string | null,
 ): Promise<string | null> {
   try {
-    const profileId = await getSessionProfile(sessionId);
     if (profileId !== null) {
       const rows = await db
         .select({ email: profiles.email })

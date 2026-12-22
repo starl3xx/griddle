@@ -8,7 +8,7 @@ import {
 } from '@stripe/react-stripe-js';
 
 /**
- * Inline Stripe Checkout for the $6 fiat premium path (M5-premium-embedded).
+ * Inline Stripe Checkout for the card path (M5-premium-embedded).
  *
  * The provider calls `fetchClientSecret` once on mount — it POSTs to our
  * existing `/api/stripe/checkout` with `mode: 'embedded'` and returns

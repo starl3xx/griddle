@@ -1,9 +1,27 @@
 import { NextResponse } from 'next/server';
-import { createPublicClient, http, parseEventLogs } from 'viem';
+import {
+  createPublicClient,
+  http,
+  parseEventLogs,
+  TransactionReceiptNotFoundError,
+  type Address,
+  type Log,
+} from 'viem';
 import { base } from 'viem/chains';
 import { griddlePremiumAbi } from '@/lib/contracts/griddlePremiumAbi';
-import { getGriddlePremiumAddress } from '@/lib/contracts/addresses';
-import { recordCryptoUnlock, HandleTakenError, EmailTakenError } from '@/lib/db/queries';
+import {
+  getGriddlePremiumAddress,
+  getPremiumTreasuryAddress,
+  getUsdcAddress,
+} from '@/lib/contracts/addresses';
+import { findUsdcPayment } from '@/lib/contracts/usdcPayment';
+import {
+  getProfileByWallet,
+  recordCryptoUnlock,
+  HandleTakenError,
+  EmailTakenError,
+} from '@/lib/db/queries';
+import { PREMIUM_PRICE_USDC, PREMIUM_USDC_SINCE_BLOCK } from '@/lib/premium';
 import { recordFunnelEvent } from '@/lib/funnel/record';
 import { getSessionId } from '@/lib/session';
 import { getSessionWallet } from '@/lib/wallet-session';
@@ -17,21 +35,23 @@ import { isValidEmail, normalizeEmail } from '@/lib/email';
  *
  * Body: `{ txHash: '0x…' }`
  *
- * Called by the client after `unlockWithUsdc` lands on-chain. The
- * client-supplied wallet / amount are NOT trusted — this route reads
- * the transaction receipt from a public Base RPC and parses the
- * `UnlockedWithUsdcSwap` event emitted by our GriddlePremium contract.
- * That gives us four independent facts from the chain itself:
+ * Called by the client after the player sends USDC to our treasury. The
+ * client-supplied wallet and amount are NOT trusted: this route reads
+ * the transaction receipt from Base and requires all of these before
+ * granting anything:
  *
- *   1. The tx was included in a successful block
- *   2. The emitting contract is our configured GriddlePremium address
- *   3. The `user` indexed arg of the event is the real payer
- *   4. The `usdcIn` + `wordBurned` fields are the actual amounts, not
- *      client claims — these feed the admin Transactions ledger.
+ *   1. The transaction succeeded
+ *   2. It carries a Transfer event from the real USDC contract
+ *   3. The recipient is our treasury
+ *   4. The amount is exactly the Premium price
+ *   5. It was sent after USDC checkout opened
  *
- * If all four check out we upsert the premium_users row with payment
- * telemetry and echo back `{premium: true, wallet}`. Otherwise we
- * reject with a 400 and no DB write happens — the client may retry.
+ * The buyer is the Transfer event's `from`. Anything else is rejected
+ * and nothing is written; the client may retry.
+ *
+ * A GriddlePremium `UnlockedWithUsdcSwap` event is also accepted. New
+ * code never sends one, but a tab opened before M6-one-premium shipped
+ * still can, and that player has paid.
  */
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -62,12 +82,6 @@ interface VerifyBody {
 
 export async function POST(req: Request): Promise<NextResponse> {
   const premiumAddress = getGriddlePremiumAddress();
-  if (!premiumAddress) {
-    return NextResponse.json(
-      { error: 'griddle premium contract not deployed / env var unset' },
-      { status: 503 },
-    );
-  }
 
   let body: VerifyBody;
   try {
@@ -76,8 +90,9 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'invalid json body' }, { status: 400 });
   }
 
-  const txHash = body.txHash;
-  if (typeof txHash !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+  // Lowercased so the same payment always matches its recorded sale.
+  const txHash = typeof body.txHash === 'string' ? body.txHash.toLowerCase() : '';
+  if (!/^0x[a-f0-9]{64}$/.test(txHash)) {
     return NextResponse.json({ error: 'txHash must be 0x + 64 hex' }, { status: 400 });
   }
 
@@ -123,7 +138,13 @@ export async function POST(req: Request): Promise<NextResponse> {
   let receipt: Awaited<ReturnType<typeof publicClient.getTransactionReceipt>>;
   try {
     receipt = await publicClient.getTransactionReceipt({ hash: txHash as `0x${string}` });
-  } catch {
+  } catch (err) {
+    // 404 only when Base says it has no such transaction. The client
+    // takes a lasting 404 as a lost payment and offers to start over.
+    if (!(err instanceof TransactionReceiptNotFoundError)) {
+      console.error('[premium/verify] could not read Base', err);
+      return NextResponse.json({ error: 'could not reach Base; please retry' }, { status: 503 });
+    }
     return NextResponse.json(
       { error: 'transaction not yet indexed; retry shortly' },
       { status: 404 },
@@ -131,45 +152,51 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   if (receipt.status !== 'success') {
-    return NextResponse.json({ error: 'transaction reverted' }, { status: 400 });
+    return NextResponse.json({ error: 'transaction reverted', code: 'payment_invalid' }, { status: 400 });
   }
 
-  const ourLogs = receipt.logs.filter(
-    (l) => l.address.toLowerCase() === premiumAddress,
-  );
-  if (ourLogs.length === 0) {
+  const usdcPayment =
+    receipt.blockNumber >= PREMIUM_USDC_SINCE_BLOCK
+      ? findUsdcPayment({
+          logs: receipt.logs,
+          usdc: getUsdcAddress(),
+          treasury: getPremiumTreasuryAddress(),
+          amount: PREMIUM_PRICE_USDC,
+        })
+      : null;
+  const payment =
+    usdcPayment ||
+    (premiumAddress && findLegacyUnlock(receipt.logs, premiumAddress)) ||
+    null;
+  if (!payment) {
     return NextResponse.json(
-      { error: 'transaction did not emit a GriddlePremium event' },
+      { error: 'no Premium payment found in this transaction', code: 'payment_invalid' },
       { status: 400 },
     );
   }
-
-  const parsed = parseEventLogs({
-    abi: griddlePremiumAbi,
-    eventName: 'UnlockedWithUsdcSwap',
-    logs: ourLogs,
-  });
-
-  if (parsed.length === 0) {
-    return NextResponse.json(
-      { error: 'no UnlockedWithUsdcSwap event in transaction' },
-      { status: 400 },
-    );
-  }
-
-  const event = parsed[0];
-  const wallet = event.args.user.toLowerCase();
-  const usdcIn = event.args.usdcIn;
-  const wordBurned = event.args.wordBurned;
+  const wallet = payment.from;
+  const usdcIn = payment.amount;
 
   if (!isValidAddress(wallet)) {
-    return NextResponse.json({ error: 'event user is not a valid address' }, { status: 400 });
+    return NextResponse.json({ error: 'payer is not a valid address' }, { status: 400 });
+  }
+
+  // The form is only shown to a wallet with no username yet, so once
+  // there is one, ignore whatever identity the caller sent.
+  const existingProfile = await getProfileByWallet(wallet);
+  if (existingProfile?.handle) {
+    handle = null;
+    email = null;
+  } else if (existingProfile?.email) {
+    email = null;
   }
 
   // Transaction hashes are public, so anyone can call this route with
   // someone else's payment. Only the payer may name the account: a
   // stranger's email here would let them sign in as the payer.
+  let identityIgnored = false;
   if ((await getSessionWallet(sessionId)) !== wallet) {
+    identityIgnored = handle !== null || email !== null;
     handle = null;
     email = null;
   }
@@ -192,7 +219,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   //     Client is told via `emailTaken: true` so the UI can explain.
   let emailTaken = false;
   try {
-    await recordCryptoUnlock({ wallet, txHash, usdcAmount: usdcIn, wordBurned, handle, email });
+    await recordCryptoUnlock({ wallet, txHash, usdcAmount: usdcIn, handle, email });
   } catch (err) {
     if (err instanceof HandleTakenError) {
       return NextResponse.json(
@@ -211,15 +238,14 @@ export async function POST(req: Request): Promise<NextResponse> {
           wallet,
           txHash,
           usdcAmount: usdcIn,
-          wordBurned,
           handle,
           email: null,
         });
       } catch (retryErr) {
         // Retry can still fail if the handle is ALSO taken — surface
         // as 409 so the client can re-prompt. Any other error is a
-        // 500; the on-chain burn already landed, so a re-verify on
-        // next page load picks up premium via the wallet-keyed read.
+        // 500. The payment already landed, and the client keeps the
+        // hash so the player can check again.
         if (retryErr instanceof HandleTakenError) {
           return NextResponse.json(
             { error: 'That username is taken.', code: 'handle_taken', wallet, txHash },
@@ -250,5 +276,19 @@ export async function POST(req: Request): Promise<NextResponse> {
     console.warn('[premium/verify] funnel telemetry emit failed', err);
   }
 
-  return NextResponse.json({ premium: true, wallet, txHash, emailTaken });
+  return NextResponse.json({ premium: true, wallet, txHash, emailTaken, identityIgnored });
+}
+
+/** An unlock paid through the GriddlePremium contract by an old tab. */
+function findLegacyUnlock(
+  logs: Log[],
+  premiumAddress: Address,
+): { from: Address; amount: bigint } | null {
+  const [event] = parseEventLogs({
+    abi: griddlePremiumAbi,
+    eventName: 'UnlockedWithUsdcSwap',
+    logs: logs.filter((l) => l.address.toLowerCase() === premiumAddress),
+  });
+  if (!event) return null;
+  return { from: event.args.user.toLowerCase() as Address, amount: event.args.usdcIn };
 }

@@ -39,7 +39,7 @@ const LazyConnectFlow = dynamic(() => import('@/components/LazyConnectFlow'), {
 
 /**
  * Same lazy-import reasoning as LazyConnectFlow: the crypto unlock flow
- * brings in permit signing + contract writes on top of the connect bundle.
+ * brings in the USDC payment on top of the connect bundle.
  * Only loaded when the user actually clicks "Pay with crypto" — non-paying
  * users never see any of the wagmi/viem write path code.
  */
@@ -1041,7 +1041,7 @@ export default function GameClient({
   const handleUnlockCrypto = useCallback(() => {
     trackEvent({ name: 'upgrade_clicked', method: 'crypto' });
     // checkout_started fires from PremiumCryptoFlow at the actual
-    // permit-signed / tx-broadcast moment, not here — otherwise it
+    // moment the wallet is asked to pay, not here — otherwise it
     // would be redundant with upgrade_clicked in the same tick and
     // would blend different semantics with the fiat path (which
     // fires started only after Stripe session creation succeeds).
@@ -1158,6 +1158,12 @@ export default function GameClient({
     if (sessionWallet) {
       void refreshPremium(sessionWallet);
     }
+  }, [sessionWallet, refreshPremium]);
+
+  // They may have paid already: Premium is recorded before the username.
+  const closeCryptoFlow = useCallback(() => {
+    setShowCryptoFlow(false);
+    if (sessionWallet) void refreshPremium(sessionWallet);
   }, [sessionWallet, refreshPremium]);
 
   const handleCryptoUnlocked = useCallback(
@@ -1511,6 +1517,7 @@ export default function GameClient({
           sessionWallet={sessionWallet}
           forceHostedFiat={inMiniApp}
           onClose={() => setPremiumGate(null)}
+          signedIn={profile !== null}
           onUnlockCrypto={handleUnlockCrypto}
           onUnlockFiat={handleUnlockFiatHosted}
           onUpgradeClickedFiat={handleUpgradeClickedFiat}
@@ -1522,7 +1529,7 @@ export default function GameClient({
       {showCryptoFlow && (
         <div
           className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 animate-fade-in"
-          onClick={() => setShowCryptoFlow(false)}
+          onClick={closeCryptoFlow}
         >
           <div
             className="modal-sheet animate-slide-up"
@@ -1530,7 +1537,7 @@ export default function GameClient({
           >
             <LazyPremiumCryptoFlow
               onUnlocked={handleCryptoUnlocked}
-              onCancel={() => setShowCryptoFlow(false)}
+              onCancel={closeCryptoFlow}
             />
           </div>
         </div>

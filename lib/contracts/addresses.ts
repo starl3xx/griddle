@@ -13,13 +13,23 @@ function parse(value: string | undefined): `0x${string}` | null {
 }
 
 /**
- * GriddlePremium contract. Null until M5-contracts deploys it on Base mainnet
- * and the env var is set. Crypto-unlock flow checks for non-null
- * before rendering and surfaces a "crypto checkout is not configured"
- * message if missing.
+ * GriddlePremium contract. New purchases no longer touch it. Still
+ * needed to settle card sales made before M6-one-premium, whose $WORD
+ * sits in its escrow, and to honour an unlock sent from an old tab.
  */
 export function getGriddlePremiumAddress(): `0x${string}` | null {
   return parse(process.env.NEXT_PUBLIC_GRIDDLE_PREMIUM_ADDRESS);
+}
+
+/**
+ * Wallet that receives USDC Premium payments. Public by nature: players
+ * send to it. Defaults to the revenue wallet shared with Lexigotchi,
+ * whose Shop sales land there too, which is why `findUsdcPayment` only
+ * accepts the exact Premium price. Env can override it for testing.
+ */
+export function getPremiumTreasuryAddress(): `0x${string}` {
+  const fromEnv = parse(process.env.NEXT_PUBLIC_PREMIUM_TREASURY_ADDRESS);
+  return fromEnv ?? '0xf606145af72ddb5d2cad146ac0a9c05d32367f1a';
 }
 
 /**

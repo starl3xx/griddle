@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSessionId } from '@/lib/session';
 import { getSessionWallet } from '@/lib/wallet-session';
 import { claimAndClearSessionPremium, setSessionPremium } from '@/lib/session-premium';
+import { externalIdForStripe } from '@/lib/contracts/escrowSigner';
 import { recordFiatUnlock } from '@/lib/db/queries';
 import { isValidAddress } from '@/lib/address';
 import { checkRateLimit, rateLimitResponseInit } from '@/lib/rate-limit';
@@ -72,13 +73,19 @@ export async function POST(req: Request): Promise<NextResponse> {
     await recordFiatUnlock({
       stripeSessionId: sessionPremium.stripeSessionId,
       wallet: wallet.toLowerCase(),
+      externalId: externalIdForStripe(sessionPremium.stripeSessionId),
+      amountCents: sessionPremium.amountCents,
     });
   } catch (err) {
     // DB write failed — restore the session key so the user doesn't lose
     // their premium record. They can retry migration later (on next wallet
     // connect) and the session check still works in the meantime.
     console.error('[premium/migrate] DB write failed, restoring session key', err);
-    await setSessionPremium(sessionId, sessionPremium.stripeSessionId).catch(() => {
+    await setSessionPremium(
+      sessionId,
+      sessionPremium.stripeSessionId,
+      sessionPremium.amountCents,
+    ).catch(() => {
       // Best-effort restore. If this also fails, the Stripe session id is
       // still on the profiles row (via the webhook's upsertProfile call),
       // so the audit trail is intact even if the migration needs a retry.

@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { db } from './client';
 import {
   puzzles,
@@ -888,6 +888,43 @@ export async function getProfileByWallet(wallet: string): Promise<ProfileRow | n
 }
 
 /**
+ * What a card sale needs to know about an account. Raw SQL, see
+ * "Drizzle wallet-eq drift" in README Code Style.
+ */
+export async function getProfilePurchase(
+  by: { id: number } | { wallet: string } | { stripeSessionId: string },
+): Promise<{
+  id: number;
+  wallet: string | null;
+  premiumSource: string | null;
+  stripeSessionId: string | null;
+} | null> {
+  const match =
+    'id' in by
+      ? sql`id = ${by.id}::int`
+      : 'wallet' in by
+        ? sql`wallet = ${by.wallet.toLowerCase()}::text`
+        : sql`stripe_session_id = ${by.stripeSessionId}::text`;
+  const result = await db.execute<{
+    id: number;
+    wallet: string | null;
+    premiumSource: string | null;
+    stripeSessionId: string | null;
+  }>(sql`
+    SELECT
+      id,
+      lower(wallet)      AS wallet,
+      premium_source     AS "premiumSource",
+      stripe_session_id  AS "stripeSessionId"
+    FROM profiles
+    WHERE ${match}
+    LIMIT 1
+  `);
+  const rows = Array.isArray(result) ? result : (result.rows ?? []);
+  return rows[0] ?? null;
+}
+
+/**
  * Lookup by handle, case-insensitive. Uses `lower(handle)` to hit the
  * `profiles_handle_lower_idx` unique index rather than scanning.
  */
@@ -1759,9 +1796,10 @@ export async function deleteAdminProfile(profileId: number): Promise<boolean> {
 }
 
 /**
- * Record a paid premium unlock from the crypto path (direct permit-burn).
- * Called by `/api/premium/verify` after the server independently confirms
- * the `UnlockedWithBurn` event on the GriddlePremium contract. Idempotent
+ * Record a paid premium unlock from the crypto path. Called by
+ * `/api/premium/verify` after the server independently confirms the
+ * USDC payment on-chain. `word_burned` stays null: only sales made
+ * before M6-one-premium swapped to $WORD. Idempotent
  * on wallet  -  a replayed verify re-runs the same upsert with the same
  * txHash and ends up at identical state.
  */
@@ -1771,8 +1809,6 @@ export interface RecordCryptoUnlockInput {
   /** USDC pulled on-chain (6-decimal units). Serialized to the
    *  numeric(20,6) column as a decimal string. */
   usdcAmount: bigint;
-  /** $WORD wei burned in the same tx. Serialized as a decimal string. */
-  wordBurned: bigint;
   /**
    * Optional handle the player chose in the inline crypto unlock form.
    * Required by the UI when no profile exists for this wallet (so we
@@ -1812,18 +1848,27 @@ export async function getPremiumRowByWallet(wallet: string): Promise<{
   externalId: string | null;
   escrowStatus: string | null;
 } | null> {
-  const rows = await db
-    .select({
-      wallet: premiumUsers.wallet,
-      source: premiumUsers.source,
-      unlockedAt: premiumUsers.unlockedAt,
-      externalId: premiumUsers.externalId,
-      escrowStatus: premiumUsers.escrowStatus,
-    })
-    .from(premiumUsers)
-    .where(eq(premiumUsers.wallet, wallet.toLowerCase()))
-    .limit(1);
-  return rows[0] ?? null;
+  // Raw SQL, see "Drizzle wallet-eq drift" in README Code Style.
+  const result = await db.execute<{
+    wallet: string;
+    source: string;
+    unlockedAt: Date | string;
+    externalId: string | null;
+    escrowStatus: string | null;
+  }>(sql`
+    SELECT
+      wallet,
+      source,
+      unlocked_at    AS "unlockedAt",
+      external_id    AS "externalId",
+      escrow_status  AS "escrowStatus"
+    FROM premium_users
+    WHERE wallet = ${wallet.toLowerCase()}::text
+    LIMIT 1
+  `);
+  const rows = Array.isArray(result) ? result : (result.rows ?? []);
+  const row = rows[0];
+  return row ? { ...row, unlockedAt: new Date(row.unlockedAt) } : null;
 }
 
 export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promise<void> {
@@ -1832,7 +1877,6 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
   // dollar-precision decimal string for the numeric(20, 6) column.
   // Explicit string representation avoids JS number precision loss.
   const usdcDecimal = formatUsdc6(input.usdcAmount);
-  const wordBurnedStr = input.wordBurned.toString();
   // Optional email snapshot from the inline unlock form. Lowercased so
   // later lookups (magic-link signup, admin search) don't need a case
   // fold at read time. `undefined` means the caller didn't collect one
@@ -1849,8 +1893,7 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
       reason: null,
       stripeSessionId: null,
       usdcAmount: usdcDecimal,
-      wordBurned: wordBurnedStr,
-      // Crypto burns immediately — no escrow lifecycle to track.
+      wordBurned: null,
       escrowStatus: null,
       escrowOpenTx: null,
       escrowBurnTx: null,
@@ -1872,7 +1915,8 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
         // txHash / grantedBy / reason clearing pattern above.
         stripeSessionId: null,
         usdcAmount: usdcDecimal,
-        wordBurned: wordBurnedStr,
+        // Re-checking an older on-chain burn must not erase its record.
+        wordBurned: sql`CASE WHEN lower(${premiumUsers.txHash}) = lower(excluded.tx_hash) THEN ${premiumUsers.wordBurned} END`,
         escrowStatus: null,
         escrowOpenTx: null,
         escrowBurnTx: null,
@@ -1881,7 +1925,8 @@ export async function recordCryptoUnlock(input: RecordCryptoUnlockInput): Promis
         // wallet already had (e.g. an email captured by a prior fiat
         // attempt that later got overwritten by a crypto re-unlock).
         email: sql`COALESCE(excluded.email, ${premiumUsers.email})`,
-        unlockedAt: new Date(),
+        // Checking the same payment again keeps its original sale date.
+        unlockedAt: sql`CASE WHEN lower(${premiumUsers.txHash}) = lower(excluded.tx_hash) THEN ${premiumUsers.unlockedAt} ELSE excluded.unlocked_at END`,
       },
     });
 
@@ -1924,18 +1969,18 @@ export interface RecordFiatUnlockInput {
   stripeSessionId: string;
   wallet?: string | null;
   handle?: string | null;
-  /** Populated when the webhook successfully opened the on-chain
-   *  escrow via `unlockForUser`. Null when the call failed + was
-   *  enqueued for retry; the sync cron will backfill it. */
-  escrowOpenTx?: string | null;
-  /** keccak256(stripeSessionId) — same key the contract uses. */
+  /** keccak256(stripeSessionId). How the webhook's duplicate-payment
+   *  guard and the hourly reconcile recognise their own session. */
   externalId?: string | null;
-  /** $WORD wei pulled into escrow. Stringified; DB column is
-   *  numeric(40,0). */
-  wordAmount?: bigint | null;
-  /** 'pending' | 'burned' | 'refunded'. Defaults to 'pending' at
-   *  write time. */
-  escrowStatus?: 'pending' | 'burned' | 'refunded' | null;
+  /** What Stripe actually charged. Stored in dollars in `usdc_amount`
+   *  so revenue uses the real price of each sale. */
+  amountCents?: number | null;
+  /**
+   * Profile the buyer was signed in to when they paid, for a purchase
+   * with no wallet. Must come from the session binding, never from an
+   * email or anything else typed at checkout.
+   */
+  signedInProfileId?: number | null;
   /**
    * Email from `session.customer_details.email`. Stripe collects email
    * on every checkout, so this is effectively required on the fiat
@@ -1969,43 +2014,10 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
     // the buyer disconnects wallet A and connects wallet B). The audit
     // trail for wallet-path fiat purchases is in the profiles row written
     // below, which always carries the stripe_session_id.
-    // Only record the quoted $WORD amount when the escrow actually
-    // opened on-chain (escrowStatus='pending'). If the escrow call
-    // failed, the quote is stale and writing it to `word_burned`
-    // would show a bogus figure in the admin ledger until the retry
-    // cron fixes it.
-    const wordBurnedValue =
-      input.escrowStatus === 'pending' && input.wordAmount
-        ? input.wordAmount.toString()
-        : null;
-
-    // `onConflictDoUpdate` scoped by a WHERE clause: we want to
-    // update escrow fields ONLY when the existing row belongs to the
-    // same Stripe session (externalId match) OR we're freshly
-    // filling in a row we previously wrote with null escrow fields.
-    // This fixes the Stripe-webhook-replay case where the first
-    // attempt failed on-chain (row has null escrow fields + matching
-    // externalId) and the retry succeeded: without this update the
-    // successful escrow_open_tx + escrow_status='pending' would be
-    // silently dropped by onConflictDoNothing, leaving the admin
-    // ledger permanently stuck.
-    //
-    // We must NOT overwrite a crypto or admin_grant row — the
-    // webhook's `getPremiumRowByWallet` + externalId guard already
-    // prevents reaching here in that case, and the WHERE clause is
-    // defense-in-depth.
-    // Use COALESCE on the update side so the upsert enriches existing
-    // rows rather than overwriting them. Two webhook-replay scenarios
-    // motivate this:
-    //   (a) First call succeeded end-to-end → row has real tx hash +
-    //       amount. Replay with nulls must NOT clobber them.
-    //   (b) First call opened the escrow on-chain but CRASHED before
-    //       recordFiatUnlock (DB timeout, Neon blip). Replay hits
-    //       EscrowAlreadyExists, passes escrowStatus='pending' +
-    //       nulls elsewhere. No row exists, so INSERT runs — user
-    //       gets their premium row. escrow_open_tx stays null (lost
-    //       to the first-call crash); cron's EscrowBurned/Refunded
-    //       scan still reaches the row via externalId at settle time.
+    // On a webhook replay, COALESCE fills gaps and never overwrites. The
+    // WHERE clause keeps a card payment from touching a crypto or
+    // admin_grant row; the webhook's own guard already prevents it.
+    const amount = input.amountCents != null ? (input.amountCents / 100).toFixed(2) : null;
     await db
       .insert(premiumUsers)
       .values({
@@ -2015,20 +2027,15 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
         grantedBy: null,
         reason: null,
         stripeSessionId: null,
-        escrowStatus: input.escrowStatus ?? null,
-        escrowOpenTx: input.escrowOpenTx ?? null,
-        escrowBurnTx: null,
         externalId: input.externalId ?? null,
-        wordBurned: wordBurnedValue,
+        usdcAmount: amount,
         email: emailValue,
       })
       .onConflictDoUpdate({
         target: premiumUsers.wallet,
         set: {
-          escrowStatus: sql`COALESCE(${premiumUsers.escrowStatus}, excluded.escrow_status)`,
-          escrowOpenTx: sql`COALESCE(${premiumUsers.escrowOpenTx}, excluded.escrow_open_tx)`,
           externalId: sql`COALESCE(${premiumUsers.externalId}, excluded.external_id)`,
-          wordBurned: sql`COALESCE(${premiumUsers.wordBurned}, excluded.word_burned)`,
+          usdcAmount: sql`COALESCE(${premiumUsers.usdcAmount}, excluded.usdc_amount)`,
           // Backfill a missing email (e.g. pre-M6 fiat row re-settled by
           // a later webhook replay). Never clobber an existing email —
           // the first capture is the receipt-of-record address.
@@ -2069,6 +2076,53 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
   // Future work: a magic-link-to-claim flow where the real email
   // owner explicitly links an orphaned purchase after verifying.
   if (!wallet && !handle && emailValue) {
+    // Signed-in buyer: attach the purchase to the account they were
+    // using. This is the buyer's own session, not the unverified email,
+    // so the warning above does not apply.
+    if (input.signedInProfileId != null) {
+      const attached = await db
+        .update(profiles)
+        .set({
+          premiumSource: 'fiat',
+          stripeSessionId: input.stripeSessionId,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(profiles.id, input.signedInProfileId),
+            isNull(profiles.wallet),
+            // Never replace a different purchase that landed first.
+            or(
+              isNull(profiles.premiumSource),
+              eq(profiles.stripeSessionId, input.stripeSessionId),
+            ),
+          ),
+        )
+        .returning({ id: profiles.id });
+      if (attached.length > 0) return;
+
+      const account = await getProfilePurchase({ id: input.signedInProfileId });
+      if (account) {
+        const row = account.wallet ? await getPremiumRowByWallet(account.wallet) : null;
+        const hasOtherPurchase =
+          (account.premiumSource && account.stripeSessionId !== input.stripeSessionId) ||
+          (row && row.externalId !== input.externalId);
+        if (account.wallet && !hasOtherPurchase) {
+          // They linked a wallet after the caller looked them up. This
+          // writes the wallet row before the account, so a failure leaves
+          // the sale unrecorded and the hourly Stripe check picks it up.
+          await recordFiatUnlock({ ...input, wallet: account.wallet, signedInProfileId: null });
+          return;
+        }
+        // Left unrecorded on purpose: the hourly Stripe check reports it
+        // until someone refunds it.
+        console.warn('[recordFiatUnlock] account already premium, manual refund required', {
+          profileId: input.signedInProfileId,
+          stripeSessionId: input.stripeSessionId,
+        });
+        return;
+      }
+    }
     try {
       const inserted = await db
         .insert(profiles)
@@ -2101,12 +2155,15 @@ export async function recordFiatUnlock(input: RecordFiatUnlockInput): Promise<vo
     return;
   }
 
+  // The card email only fills a blank. It is unverified, and replacing
+  // the address someone signs in with would lock them out.
+  const current = wallet ? await getProfileByWallet(wallet) : null;
   await upsertProfile({
     wallet: wallet ?? undefined,
     handle: handle ?? undefined,
     premiumSource: 'fiat',
     stripeSessionId: input.stripeSessionId,
-    email: emailValue ?? undefined,
+    email: current?.email ? undefined : (emailValue ?? undefined),
   }).catch((err) => {
     console.error('[recordFiatUnlock] upsertProfile failed (non-fatal, premium_users row committed)', err);
   });
@@ -4056,7 +4113,7 @@ import type {
 import { scoreWord } from '@/lib/puzzles/difficulty-score';
 import {
   CRYPTO_FALLBACK_USD,
-  FIAT_PRICE_USD,
+  FIAT_FALLBACK_USD,
 } from '@/lib/admin/revenue-assumptions';
 
 // ── DAU / WAU / MAU and trend series ────────────────────────────────
@@ -4447,9 +4504,10 @@ export async function getNeverSolvedPuzzles(): Promise<Array<{ puzzleId: number;
 
 export interface RevenueBreakdown {
   crypto: { count: number; usd: number };
-  /** Fiat confirmed-burned — the money is realized. */
+  /** Card sales that are final: every sale since M6-one-premium, plus
+   *  older ones whose $WORD escrow has been burned. */
   fiatBurned: { count: number; usd: number };
-  /** Fiat paid but escrow still pending — money owed, not yet booked. */
+  /** Card sales from before M6-one-premium still waiting in escrow. */
   fiatPending: { count: number; usd: number };
   /** Fiat refunded — revenue reversed. */
   fiatRefunded: { count: number; usd: number };
@@ -4464,13 +4522,16 @@ export async function getRevenueBreakdown(windowDays?: number): Promise<RevenueB
     : sql`true`;
   const rows = await db.execute<{
     source: string; escrow_status: string | null;
-    count: number; usdc_sum: number | null;
+    count: number; usd: number | string | null;
   }>(sql`
     SELECT
       source,
       escrow_status,
       count(*)::int AS count,
-      sum(coalesce(usdc_amount, 0))::float AS usdc_sum
+      sum(coalesce(usdc_amount, case source
+        when 'crypto' then ${CRYPTO_FALLBACK_USD}::numeric
+        when 'fiat' then ${FIAT_FALLBACK_USD}::numeric
+        else 0 end))::float AS usd
     FROM premium_users
     WHERE ${timeBound}
     GROUP BY source, escrow_status
@@ -4488,10 +4549,9 @@ export async function getRevenueBreakdown(windowDays?: number): Promise<RevenueB
   for (const r of rows) {
     if (r.source === 'crypto') {
       breakdown.crypto.count += r.count;
-      // USDC is ~$1. Fall back to constant for legacy rows with null amount.
-      breakdown.crypto.usd += (r.usdc_sum ?? 0) + (r.usdc_sum ? 0 : r.count * CRYPTO_FALLBACK_USD);
+      breakdown.crypto.usd += Number(r.usd ?? 0);
     } else if (r.source === 'fiat') {
-      const usd = r.count * FIAT_PRICE_USD;
+      const usd = Number(r.usd ?? 0);
       if (r.escrow_status === 'burned' || r.escrow_status === null) {
         breakdown.fiatBurned.count += r.count;
         breakdown.fiatBurned.usd += usd;
@@ -4524,7 +4584,7 @@ export async function getMtdGrossRevenue(): Promise<number> {
         when source = 'crypto'
           then coalesce(usdc_amount, ${CRYPTO_FALLBACK_USD})
         when source = 'fiat' and (escrow_status is null or escrow_status = 'burned')
-          then ${FIAT_PRICE_USD}
+          then coalesce(usdc_amount, ${FIAT_FALLBACK_USD})
         else 0
       end
     ), 0)::float AS total
@@ -4559,7 +4619,7 @@ export async function getRevenueSeries(days: number): Promise<Array<{ day: strin
       ), 0)::float AS crypto,
       coalesce(sum(
         case when pu.source = 'fiat' and (pu.escrow_status is null or pu.escrow_status = 'burned')
-             then ${FIAT_PRICE_USD}
+             then coalesce(pu.usdc_amount, ${FIAT_FALLBACK_USD})
              else 0 end
       ), 0)::float AS fiat
     FROM day_series ds

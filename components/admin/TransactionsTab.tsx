@@ -144,7 +144,7 @@ export function TransactionsTab() {
               <TableHead>Player</TableHead>
               <TableHead>Email</TableHead>
               <TableHead>Source</TableHead>
-              <TableHead className="text-right">USDC</TableHead>
+              <TableHead className="text-right">Paid</TableHead>
               <TableHead className="text-right">$WORD burned</TableHead>
               <TableHead>Escrow</TableHead>
               <TableHead>Unlocked</TableHead>
@@ -194,7 +194,7 @@ export function TransactionsTab() {
                     {formatWordDisplay(row.wordBurned)}
                   </TableCell>
                   <TableCell>
-                    <EscrowPill status={row.escrowStatus} source={row.source} />
+                    <EscrowPill status={row.escrowStatus} source={row.source} burned={row.wordBurned !== null} />
                   </TableCell>
                   <TableCell className="text-sm text-gray-600 dark:text-gray-400">
                     {formatDate(row.unlockedAt)}
@@ -287,11 +287,14 @@ function SourceBadge({ source }: { source: string }) {
 function EscrowPill({
   status,
   source,
+  burned,
 }: {
   status: 'pending' | 'burned' | 'refunded' | null;
   source: string;
+  /** Only sales made before M6-one-premium burned $WORD. */
+  burned: boolean;
 }) {
-  if (source === 'crypto') {
+  if (source === 'crypto' && burned) {
     return <span className="text-xs text-gray-500 dark:text-gray-400">burned on unlock</span>;
   }
   if (source === 'admin_grant') {
