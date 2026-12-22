@@ -6,6 +6,7 @@ import { getGriddlePremiumAddress } from '@/lib/contracts/addresses';
 import { recordCryptoUnlock, HandleTakenError, EmailTakenError } from '@/lib/db/queries';
 import { recordFunnelEvent } from '@/lib/funnel/record';
 import { getSessionId } from '@/lib/session';
+import { getSessionWallet } from '@/lib/wallet-session';
 import { isValidAddress } from '@/lib/address';
 import { checkRateLimit, rateLimitResponseInit } from '@/lib/rate-limit';
 import { validateUsername } from '@/lib/username';
@@ -163,6 +164,14 @@ export async function POST(req: Request): Promise<NextResponse> {
 
   if (!isValidAddress(wallet)) {
     return NextResponse.json({ error: 'event user is not a valid address' }, { status: 400 });
+  }
+
+  // Transaction hashes are public, so anyone can call this route with
+  // someone else's payment. Only the payer may name the account: a
+  // stranger's email here would let them sign in as the payer.
+  if ((await getSessionWallet(sessionId)) !== wallet) {
+    handle = null;
+    email = null;
   }
 
   // Attempt the unlock with the supplied identity anchors. Two typed

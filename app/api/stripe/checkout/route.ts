@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getStripe, STRIPE_PRICE_ID } from '@/lib/stripe';
 import { SITE_URL } from '@/lib/site';
-import { isValidAddress } from '@/lib/address';
 import { getSessionId } from '@/lib/session';
 import { getSessionProfile } from '@/lib/session-profile';
 import { getSessionWallet } from '@/lib/wallet-session';
@@ -41,7 +40,6 @@ export const dynamic = 'force-dynamic';
 type CheckoutMode = 'embedded' | 'hosted';
 
 interface CheckoutRequestBody {
-  wallet?: string;
   mode?: CheckoutMode;
 }
 
@@ -60,12 +58,13 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: 'invalid json body' }, { status: 400 });
   }
 
-  const wallet = body.wallet && isValidAddress(body.wallet)
-    ? body.wallet.toLowerCase()
-    : null;
   const mode: CheckoutMode = body.mode === 'hosted' ? 'hosted' : 'embedded';
 
   const sessionId = await getSessionId();
+  // The webhook files the sale, and the buyer's email, under this
+  // wallet. So it has to be one the session has proven, never one the
+  // request names.
+  const wallet = await getSessionWallet(sessionId);
 
   // Prefill email when the user is already signed in. Resolve by
   // session→profile binding first (magic-link / email-auth users),
@@ -191,20 +190,12 @@ async function resolvePrefillEmail(
       if (email && isValidEmail(email)) return email;
     }
 
-    // No session→profile binding. Try wallet→profile using the
-    // session-bound wallet only. The client-supplied `wallet` arg
-    // isn't authenticated here, so it can't be the lookup key — we'd
-    // be vulnerable to a caller prefilling someone else's email into
-    // their own Stripe session. If `wallet === sessionWallet` the
-    // sessionWallet path already covers it; if they differ, the
-    // client value is untrusted and we ignore it.
-    const sessionWallet = await getSessionWallet(sessionId);
-    void wallet; // checkout metadata; intentionally not used for prefill lookup
-    if (sessionWallet) {
+    // No session→profile binding. Try the session's proven wallet.
+    if (wallet) {
       const rows = await db
         .select({ email: profiles.email })
         .from(profiles)
-        .where(eq(profiles.wallet, sessionWallet))
+        .where(eq(profiles.wallet, wallet))
         .limit(1);
       const email = rows[0]?.email ?? null;
       if (email && isValidEmail(email)) return email;

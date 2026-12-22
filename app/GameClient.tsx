@@ -23,7 +23,7 @@ import { SettingsButton } from '@/components/SettingsButton';
 import { pickAvatarSeed } from '@/lib/default-avatar';
 import { NextPuzzleCountdown } from '@/components/NextPuzzleCountdown';
 import { useGriddle, type CellState, type SolveVerdict } from '@/lib/useGriddle';
-import { useFarcaster, openExternalUrl } from '@/lib/farcaster';
+import { getFarcasterToken, useFarcaster, openExternalUrl } from '@/lib/farcaster';
 import { trackEvent } from '@/lib/funnel/client';
 import type { SolvePayload } from '@/lib/telemetry';
 
@@ -662,15 +662,31 @@ export default function GameClient({
   const [profileLoaded, setProfileLoaded] = useState(false);
   const hasSessionProfile = profile !== null;
 
+  // How many times the player has left a wallet. Slow requests compare it
+  // before and after, and don't use an answer about a wallet since left.
+  const walletsLeftRef = useRef(0);
+  // Keeps an older answer from replacing a newer one.
+  const profileRequestRef = useRef(0);
+  const profileShownRef = useRef(0);
+
   /** Fetches /api/profile and updates local state. Returns the snapshot. */
   const refetchProfile = useCallback(async (): Promise<ProfileSnapshot | null> => {
     try {
-      const res = await fetch('/api/profile');
-      if (!res.ok) { setProfileLoaded(true); return null; }
-      const data = (await res.json()) as { profile: ProfileSnapshot | null };
-      setProfile(data.profile);
-      setProfileLoaded(true);
-      return data.profile;
+      for (;;) {
+        const request = ++profileRequestRef.current;
+        const walletsLeft = walletsLeftRef.current;
+        const res = await fetch('/api/profile');
+        if (!res.ok) { setProfileLoaded(true); return null; }
+        const data = (await res.json()) as { profile: ProfileSnapshot | null };
+        // They left a wallet while we waited, so ask again.
+        if (walletsLeft !== walletsLeftRef.current) continue;
+        if (request > profileShownRef.current) {
+          profileShownRef.current = request;
+          setProfile(data.profile);
+        }
+        setProfileLoaded(true);
+        return data.profile;
+      }
     } catch {
       setProfileLoaded(true);
       return null;
@@ -767,23 +783,12 @@ export default function GameClient({
   const handleWalletConnect = useCallback(
     async (address: string) => {
       const normalized = address.toLowerCase();
-      // Link wallet in KV BEFORE setting sessionWallet in state. useDarkMode
-      // fires an effect when sessionWallet changes and immediately calls
-      // GET /api/settings (which reads the wallet via getSessionWallet from KV).
-      // If setSessionWallet fires before the link POST completes, the KV entry
-      // doesn't exist yet and the settings fetch returns wallet:null, silently
-      // skipping the dark-mode DB sync.
-      try {
-        await fetch('/api/wallet/link', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ wallet: address }),
-        });
-      } catch {
-        // link is best-effort — proceed even on failure so UI updates
-      }
-      // Emit profile_identified after the link POST so the server-side
-      // session → wallet binding exists when the event row is written.
+      const walletsLeft = walletsLeftRef.current;
+      const isStale = () => walletsLeft !== walletsLeftRef.current;
+      // ProvenConnect only calls this once the server has bound the
+      // wallet to the session, so everything below can rely on that
+      // binding: the event row, and useDarkMode's settings fetch, which
+      // fires as soon as sessionWallet changes.
       trackEvent({ name: 'profile_identified', method: 'wallet_connected' });
 
       // Farcaster miniapp: upsert a rich profile using FID + username + pfp.
@@ -806,6 +811,8 @@ export default function GameClient({
         // that was never actually POSTed, and the pfp-listening
         // effect would skip the real new URL on its next run.
         const sentPfpUrl = pfpUrlRef.current ?? null;
+        const farcasterToken = await getFarcasterToken();
+        if (isStale()) return;
         try {
           const res = await fetch('/api/profile/farcaster', {
             method: 'POST',
@@ -816,8 +823,10 @@ export default function GameClient({
               displayName: displayNameRef.current ?? null,
               avatarUrl: sentPfpUrl,
               wallet: normalized,
+              farcasterToken,
             }),
           });
+          if (isStale()) return;
           // Refetch the profile so SettingsModal + the gear avatar
           // reflect the server-side binding without a reload.
           if (res.ok) {
@@ -831,13 +840,14 @@ export default function GameClient({
           }
         } catch {/* best-effort — non-fatal */}
       } else {
-        // Non-Farcaster wallet connect: the /api/wallet/link call above
+        // Non-Farcaster wallet connect: linking the wallet
         // may have merged an existing session-profile into the wallet
         // row (or patched the wallet onto it). Refetch to pick up the
         // merged state.
         await refetchProfile();
       }
 
+      if (isStale()) return;
       setSessionWallet(normalized);
       // Check wallet premium. If the wallet doesn't have a premium_users
       // row but the session does (fiat paid before wallet connect), migrate
@@ -849,6 +859,7 @@ export default function GameClient({
       const walletData = walletRes?.ok
         ? await walletRes.json().catch(() => null) as { premium?: boolean } | null
         : null;
+      if (isStale()) return;
       if (walletData?.premium) {
         setPremium(true);
       } else if (walletRes?.ok && walletData !== null) {
@@ -862,7 +873,7 @@ export default function GameClient({
         })
           .then((r) => r.ok ? r.json() : null)
           .then((data: { migrated?: boolean } | null) => {
-            if (data?.migrated) setPremium(true);
+            if (data?.migrated && !isStale()) setPremium(true);
           })
           .catch(() => {/* best-effort */});
       }
@@ -925,18 +936,20 @@ export default function GameClient({
     const targetPfpUrl = pfpUrl;
     const targetPremium = premium;
     const controller = new AbortController();
-    fetch('/api/profile/farcaster', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        fid,
-        username,
-        displayName,
-        avatarUrl: targetPfpUrl,
-        wallet: sessionWallet,
-      }),
-      signal: controller.signal,
-    })
+    getFarcasterToken()
+      .then((farcasterToken) => fetch('/api/profile/farcaster', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          fid,
+          username,
+          displayName,
+          avatarUrl: targetPfpUrl,
+          wallet: sessionWallet,
+          farcasterToken,
+        }),
+        signal: controller.signal,
+      }))
       .then((r) => {
         if (!r.ok) return;
         lastSyncedPfpUrlRef.current = targetPfpUrl;
@@ -947,10 +960,10 @@ export default function GameClient({
     return () => controller.abort();
   }, [inMiniApp, fid, pfpUrl, sessionWallet, username, displayName, refetchProfile, premium]);
 
-  // Reset premium state on disconnect AND clear the server-side
-  // session→wallet binding so subsequent solves aren’t silently
-  // attributed to the just-disconnected wallet.
+  // Reset premium state on disconnect. ProvenConnect clears the
+  // server-side session→wallet binding, in order with its link requests.
   const handleWalletDisconnect = useCallback(() => {
+    walletsLeftRef.current += 1;
     setSessionWallet(null);
     setPremium(false);
     // Reset the pfp-sync session state so a subsequent reconnect
@@ -962,11 +975,6 @@ export default function GameClient({
     // the avatar server-side. Both refs are session-lifecycle state.
     prevPremiumRef.current = false;
     lastSyncedPfpUrlRef.current = null;
-    fetch('/api/wallet/link', { method: 'DELETE' }).catch(() => {
-      // Best-effort: the client UI is already in disconnect state,
-      // a failed delete just means the binding lingers in KV until
-      // the TTL expires or the next connect overwrites it.
-    });
   }, []);
 
   // walletEnabled gates the dynamic import of the wagmi stack. False

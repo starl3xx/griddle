@@ -4,11 +4,12 @@ import { getSessionWallet } from '@/lib/wallet-session';
 import { setSessionProfileOrThrow } from '@/lib/session-profile';
 import { upsertProfileForFarcaster } from '@/lib/db/queries';
 import { isSessionPremium } from '@/lib/premium-check';
+import { fidFromToken, isPrimaryWalletOfFid } from '@/lib/wallet-proof';
 
 /**
  * POST /api/profile/farcaster
  *
- * Body: `{ fid, username?, displayName?, avatarUrl?, wallet? }`
+ * Body: `{ fid, username?, displayName?, avatarUrl?, wallet?, farcasterToken? }`
  *
  * Called by GameClient when a wallet connects and inMiniApp === true.
  * Creates or updates the Farcaster user's profile (auto-merging if a
@@ -24,6 +25,8 @@ interface FarcasterBody {
   displayName?: string | null;
   avatarUrl?: string | null;
   wallet?: string | null;
+  /** Quick Auth token proving the caller is `fid`. */
+  farcasterToken?: string | null;
 }
 
 export async function POST(req: Request): Promise<NextResponse> {
@@ -49,12 +52,8 @@ export async function POST(req: Request): Promise<NextResponse> {
   const sessionId = await getSessionId();
 
   // Security: require the wallet in the request body to match the wallet
-  // already bound to this session in KV (set by /api/wallet/link earlier
-  // in the connect flow). This prevents arbitrary callers from claiming
-  // any FID — the caller must have already proven wallet ownership via
-  // the wagmi connector before we trust the Farcaster context data they
-  // report. Note: FID verification via SIWF is not used (miniapp-only),
-  // so the wallet match is the primary guard here.
+  // already proven by this session (/api/wallet/link, earlier in the
+  // connect flow).
   const sessionWallet = await getSessionWallet(sessionId);
   const requestWallet = body.wallet ? body.wallet.toLowerCase() : null;
 
@@ -63,6 +62,16 @@ export async function POST(req: Request): Promise<NextResponse> {
       { error: 'wallet mismatch — connect wallet before updating Farcaster profile' },
       { status: 403 },
     );
+  }
+
+  // The wallet alone doesn't say which Farcaster account this is, and
+  // the profile for that account gets bound to this session below. So
+  // the fid needs its own proof: a Quick Auth token, or, for clients
+  // that don't support one, Farcaster listing the proven wallet as that
+  // account's primary address.
+  const tokenFid = await fidFromToken(body.farcasterToken, req.headers.get('host') ?? '');
+  if (tokenFid !== body.fid && !(await isPrimaryWalletOfFid(sessionWallet, body.fid))) {
+    return NextResponse.json({ error: 'could not confirm this Farcaster account' }, { status: 403 });
   }
 
   // Premium gate for the Farcaster avatar. Non-premium users render a
