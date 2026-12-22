@@ -663,7 +663,7 @@ export default function GameClient({
   const hasSessionProfile = profile !== null;
 
   // How many times the player has left a wallet. Slow requests compare it
-  // before and after, and ignore an answer about a wallet since left.
+  // before and after, and don't use an answer about a wallet since left.
   const walletsLeftRef = useRef(0);
   // Keeps an older answer from replacing a newer one.
   const profileRequestRef = useRef(0);
@@ -671,18 +671,22 @@ export default function GameClient({
 
   /** Fetches /api/profile and updates local state. Returns the snapshot. */
   const refetchProfile = useCallback(async (): Promise<ProfileSnapshot | null> => {
-    const request = ++profileRequestRef.current;
-    const walletsLeft = walletsLeftRef.current;
     try {
-      const res = await fetch('/api/profile');
-      if (!res.ok) { setProfileLoaded(true); return null; }
-      const data = (await res.json()) as { profile: ProfileSnapshot | null };
-      if (request > profileShownRef.current && walletsLeft === walletsLeftRef.current) {
-        profileShownRef.current = request;
-        setProfile(data.profile);
+      for (;;) {
+        const request = ++profileRequestRef.current;
+        const walletsLeft = walletsLeftRef.current;
+        const res = await fetch('/api/profile');
+        if (!res.ok) { setProfileLoaded(true); return null; }
+        const data = (await res.json()) as { profile: ProfileSnapshot | null };
+        // They left a wallet while we waited, so ask again.
+        if (walletsLeft !== walletsLeftRef.current) continue;
+        if (request > profileShownRef.current) {
+          profileShownRef.current = request;
+          setProfile(data.profile);
+        }
+        setProfileLoaded(true);
+        return data.profile;
       }
-      setProfileLoaded(true);
-      return data.profile;
     } catch {
       setProfileLoaded(true);
       return null;
